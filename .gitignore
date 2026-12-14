@@ -173,6 +173,9 @@ App_Data/*.ldf
 Thumbs.db
 ehthumbs.db
 
+# Windows WSL Zone.Identifier metadata
+*:Zone.Identifier
+
 # Folder config file
 Desktop.ini
 
@@ -200,6 +203,10 @@ var/
 sdist/
 develop-eggs/
 .installed.cfg
+
+# Virtual environments
+.venv/
+venv/
 
 # Installer logs
 pip-log.txt

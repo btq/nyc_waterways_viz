@@ -95,7 +95,7 @@ def interpolate_single_timestamp(target_dt, dims_df, facts_df, sorted_station_id
         output_samples.append([int(round(interp_dir)), round(interp_speed, 2)])
 
     return {
-        'date': target_dt.strftime('%Y-%m-%d %H:%M:%S'),
+        'date': target_dt.strftime('%Y-%m-%dT%H:%M:%S'),
         'samples': output_samples
     }
 

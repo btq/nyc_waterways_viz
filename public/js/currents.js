@@ -64,6 +64,12 @@
 
     // ... (createSettings, log, view, helper functions remain unchanged) ...
 
+    function parseTimestamp(dateStr) {
+        if (!dateStr) return new Date(NaN);
+        // Normalize "YYYY-MM-DD HH:MM:SS" -> "YYYY-MM-DDTHH:MM:SS" for Safari/WebKit compatibility
+        return new Date(String(dateStr).trim().replace(" ", "T"));
+    }
+
     function loadDataForDate(dateStr) {
         if (!dataIndex) return Promise.reject("Index not loaded");
         if (!stationsData) return Promise.reject("Stations data not loaded");
@@ -98,6 +104,7 @@
                  
                  return {
                      date: timeSlice.date,
+                     timestamp: parseTimestamp(timeSlice.date).getTime(),
                      samples: samples
                  };
             });
@@ -110,7 +117,7 @@
         clearPoints();
 
         var currentData = allData[currentIndex];
-        var currentDate = new Date(currentData.date);
+        var currentDate = parseTimestamp(currentData.date);
         var targetTime = currentDate.getTime() + offsetMinutes * 60000;
         var targetDate = new Date(targetTime);
         
@@ -133,7 +140,7 @@
             var minDiff = Infinity;
 
             for (var i = 0; i < allData.length; i++) {
-                var d = new Date(allData[i].date).getTime();
+                var d = allData[i].timestamp;
                 var diff = Math.abs(d - targetTime);
                 if (diff < minDiff) {
                     minDiff = diff;
@@ -167,7 +174,7 @@
                     // Merge and Sort
                     allData = allData.concat(newData);
                     allData.sort(function(a, b) {
-                        return new Date(a.date) - new Date(b.date);
+                        return a.timestamp - b.timestamp;
                     });
                 }
                 processUpdate();
@@ -223,7 +230,7 @@
              var closestIndex = 0;
              var minDiff = Infinity;
              for (var i = 0; i < allData.length; i++) {
-                 var d = new Date(allData[i].date).getTime();
+                 var d = allData[i].timestamp;
                  var diff = Math.abs(d - now);
                  if (diff < minDiff) {
                      minDiff = diff;
@@ -404,9 +411,10 @@
     }
 
     function updateDisplayTime(dateStr) {
+        var displayDate = String(dateStr).replace("T", " ");
         d3.select(DISPLAY_ID).attr("data-date", dateStr);
-        d3.select("#current-display-time").text(dateStr);
-        displayStatus(dateStr);
+        d3.select("#current-display-time").text(displayDate);
+        displayStatus(displayDate);
     }
 
     function clearPoints() {
