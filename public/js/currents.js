@@ -47,6 +47,10 @@
     var currentField = null; // The active vector field used by the animation
     var globalSettings = null; // To store settings for re-interpolation
     var globalMasks = null;    // To store masks for re-interpolation
+    var globalTopo = null;     // To store topography for resize re-renders
+    var globalOverlay = null;  // To store active overlay interpolator
+    var stopAnimation = null;  // Cleanup hook for the running animation loop
+    var interpolationGeneration = 0; // Cancels stale in-flight interpolations
     
     // Data Loading State
     var dataIndex = null;
@@ -159,7 +163,9 @@
 
                 if (globalSettings && globalMasks) {
                      interpolateField([newData], globalSettings, globalMasks).then(function(newField) {
-                         currentField = newField;
+                         if (newField) {
+                             currentField = newField;
+                         }
                      });
                 }
             } else {
@@ -187,76 +193,22 @@
         }
     }
 
-    // ... (rest of functions) ...
-
-    var topoTask         = loadJson(displayData.topography);
-    var stationsTask     = loadJson(baseDataPath + "stations.json").then(function(data) {
-        stationsData = data;
-        return data;
-    });
-    
-    // Modified dataTask to load index and initial data
-    var dataTask         = Promise.all([loadJson(displayData.samples), stationsTask]).then(function(results) {
-        var index = results[0];
-        dataIndex = index;
-        // Determine start date
-        var startDateStr = displayData.date;
-        
-        if (!startDateStr || startDateStr === "") {
-             // Default to "today"
-             var now = new Date();
-             var year = now.getFullYear();
-             var month = (now.getMonth() + 1).toString().padStart(2, '0');
-             var day = now.getDate().toString().padStart(2, '0');
-             var todayStr = year + "-" + month + "-" + day;
-             
-             if (index[todayStr]) {
-                 startDateStr = todayStr;
-             } else if (Object.keys(index).length > 0) {
-                 // Fallback to first available if today is missing
-                 startDateStr = Object.keys(index).sort()[0];
-             } else {
-                 // Final fallback just to have a string
-                 startDateStr = todayStr; 
-             }
-        }
-        
-        return loadDataForDate(startDateStr).then(function(data) {
-             if (!data) throw "Initial data load failed or empty";
-             allData = data;
-
-             // Find closest index to "now"
-             var now = Date.now();
-             var closestIndex = 0;
-             var minDiff = Infinity;
-             for (var i = 0; i < allData.length; i++) {
-                 var d = allData[i].timestamp;
-                 var diff = Math.abs(d - now);
-                 if (diff < minDiff) {
-                     minDiff = diff;
-                     closestIndex = i;
-                 }
-             }
-             currentIndex = closestIndex;
-
-             // Set the initial date on display if it wasn't there
-             updateDisplayTime(allData[currentIndex].date);
-             return [allData[currentIndex]];
-        });
-    });
     function createSettings(topo) {
+        globalTopo = topo;
         var isFF = /firefox/i.test(navigator.userAgent);
+        var isTouch = "ontouchstart" in document.documentElement || navigator.maxTouchPoints > 0;
         var projection = createAlbersProjection(topo.bbox[0], topo.bbox[1], topo.bbox[2], topo.bbox[3], view);
         var bounds = createDisplayBounds(topo.bbox[0], topo.bbox[1], topo.bbox[2], topo.bbox[3], projection);
         var styles = [];
         var maxIntensity = 8;  // velocity at which particle color intensity is maximum
+        var particleCount = Math.min(6500, Math.max(1800, Math.round((bounds.width * bounds.height) / (isTouch ? 85 : 55))));
         var settings = {
             projection: projection,
             displayBounds: bounds,
-            particleCount: Math.round(bounds.height / 0.14),
+            particleCount: particleCount,
             maxParticleAge: 30,  // max number of frames a particle is drawn before regeneration
             velocityScale: +(bounds.height / 700).toFixed(3),  // particle speed as number of pixels per unit vector
-            fieldMaskWidth: isFF ? 2 : Math.ceil(bounds.height * 0.06),  // Wide strokes on FF are very slow
+            fieldMaskWidth: isFF ? 2 : Math.max(4, Math.min(12, Math.round(bounds.height * 0.01))),
             fadeFillStyle: isFF ? "rgba(0, 0, 0, 0.95)" : "rgba(0, 0, 0, 0.97)",  // FF Mac alpha behaves differently
             frameRate: 40,  // desired milliseconds per frame
             animate: true,
@@ -286,12 +238,30 @@
     };
 
     /**
-     * An object {width:, height:} that describes the extent of the browser's view in pixels.
+     * Computes the current viewport dimensions and capped devicePixelRatio for HiDPI canvases.
      */
-    var view = {
-        width: 1232,
-        height: 2000
-    };
+    function getViewSize() {
+        var width = Math.max(320, Math.floor(window.innerWidth || document.documentElement.clientWidth || 1232));
+        var height = Math.max(320, Math.floor(window.innerHeight || document.documentElement.clientHeight || 2000));
+        var dpr = Math.min(window.devicePixelRatio || 1, 2);
+        return { width: width, height: height, dpr: dpr };
+    }
+
+    var view = getViewSize();
+
+    function sizeLayers(v) {
+        d3.select(MAP_SVG_ID).attr("width", v.width).attr("height", v.height);
+        d3.select(FOREGROUND_SVG_ID).attr("width", v.width).attr("height", v.height);
+
+        [FIELD_CANVAS_ID, OVERLAY_CANVAS_ID].forEach(function(id) {
+            var canvas = d3.select(id).node();
+            if (!canvas) return;
+            canvas.width = Math.round(v.width * v.dpr);
+            canvas.height = Math.round(v.height * v.dpr);
+            var ctx = canvas.getContext("2d");
+            ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
+        });
+    }
 
     function asColorStyle(r, g, b, a) {
         return "rgba(" + r + ", " + g + ", " + b + ", " + a + ")";
@@ -317,10 +287,12 @@
             document.documentElement.className += " no-touch"; 
         }
 
-        d3.select(MAP_SVG_ID).attr("width", view.width).attr("height", view.height);
-        d3.select(FIELD_CANVAS_ID).attr("width", view.width).attr("height", view.height);
-        d3.select(OVERLAY_CANVAS_ID).attr("width", view.width).attr("height", view.height);
-        d3.select(FOREGROUND_SVG_ID).attr("width", view.width).attr("height", view.height);
+        sizeLayers(view);
+        clearPoints();
+
+        // Prevent clicks on HUD panels from dropping points on the map beneath them
+        d3.select("#details").on("click", function(event) { event.stopPropagation(); });
+        d3.select("#time-controls").on("click", function(event) { event.stopPropagation(); });
 
         if (overlayType) {
             d3.select(SAMPLE_LABEL_ID).attr("style", "display: inline").node().textContent = "+ " + overlayType.label;
@@ -359,21 +331,25 @@
 
         var p0 = projection([lng0, lat0]);
         var p1 = projection([lng1, lat1]);
-        var s = 1 / Math.max((p1[0] - p0[0]) / view.width, (p0[1] - p1[1]) / view.height) * 0.95;
+        var s = 1 / Math.max((p1[0] - p0[0]) / view.width, (p0[1] - p1[1]) / view.height) * 0.98;
         var t = [view.width / 2, view.height / 2];
-		
+
         return projection.scale(s).translate(t);
     }
 
     function createDisplayBounds(lng0, lat0, lng1, lat1, projection) {
         var upperLeft = projection([lng0, lat1]).map(Math.floor);
         var lowerRight = projection([lng1, lat0]).map(Math.ceil);
+        var x0 = Math.max(0, upperLeft[0]);
+        var y0 = Math.max(0, upperLeft[1]);
+        var x1 = Math.min(view.width - 1, lowerRight[0]);
+        var y1 = Math.min(view.height - 1, lowerRight[1]);
         return {
-            x: upperLeft[0],
-            y: upperLeft[1],
-            width: lowerRight[0] - upperLeft[0] + 1,
-            height: lowerRight[1] - upperLeft[1] + 1
-        }
+            x: x0,
+            y: y0,
+            width: Math.max(1, x1 - x0 + 1),
+            height: Math.max(1, y1 - y0 + 1)
+        };
     }
 
     function loadJson(resource) {
@@ -419,8 +395,9 @@
 
     function clearPoints() {
         d3.select(FOREGROUND_SVG_ID).selectAll(".user-point").remove();
-        d3.select(POINT_DETAILS_ID).node().innerHTML = "";
-        d3.select(LOCATION_ID).node().innerHTML = "&nbsp;";
+        d3.select(POINT_DETAILS_ID).node().textContent = "";
+        d3.select(LOCATION_ID).node().textContent = "";
+        d3.select(CLEAR_POINTS_ID).style("display", "none");
     }
 
     function buildMeshes(topo, settings) {
@@ -441,6 +418,7 @@
         displayStatus("Rendering map...");
         log.time("rendering map");
         var mapSvg = d3.select(MAP_SVG_ID);
+        mapSvg.selectAll("*").remove();
         mapSvg.attr("width", view.width).attr("height", view.height);
         
         mapSvg.append("path").datum(mesh.outerBoundary).attr("class", "out-boundary").attr("d", mesh.path);
@@ -470,16 +448,19 @@
         g.stroke();
 
         var width = canvas.width;
-        var data = g.getImageData(0, 0, canvas.width, canvas.height).data;
+        var height = canvas.height;
+        var data = g.getImageData(0, 0, width, height).data;
 
         log.timeEnd("render masks");
         
         var masks = {
             fieldMask: function(x, y) {
+                if (x < 0 || x >= width || y < 0 || y >= height) return false;
                 var i = (y * width + x) * 4;
                 return data[i] > 0;
             },
             displayMask: function(x, y) {
+                if (x < 0 || x >= width || y < 0 || y >= height) return false;
                 var i = (y * width + x) * 4 + 1;
                 return data[i] > 0;
             }
@@ -503,7 +484,7 @@
         data[0].samples.forEach(function(e) {
             if (isValidSample(e.current)) {
                 features.push({
-                    type: "Features",
+                    type: "Feature",
                     properties: {name: e.stationId.toString()},
                     geometry: {type: "Point", coordinates: e.coordinates}});
             }
@@ -629,6 +610,7 @@
     }
 
     function interpolateField(data, settings, masks) {
+        var myGen = ++interpolationGeneration;
         log.time("interpolating field");
         return new Promise(function(resolve, reject) {
             if (data.length === 0) {
@@ -643,11 +625,11 @@
                 return reject("NOAA station adjusting the data");
             }
 
+            var stepSize = Math.max(4, Math.min(8, Math.round(settings.displayBounds.height / 200)));
             var checkLandPenalty = function(x0, y0, x1, y1) {
                 var dx = x1 - x0;
                 var dy = y1 - y0;
                 var dist = Math.sqrt(dx * dx + dy * dy);
-                var stepSize = 8; // Optimization: sample every 8 pixels instead of every pixel
 
                 if (dist < stepSize) return 1.0;
 
@@ -708,6 +690,10 @@
 
         (function batchInterpolate() {
             try {
+                if (myGen !== interpolationGeneration) {
+                    resolve(null);
+                    return;
+                }
                 var start = +new Date;
                 while (x < xBound) {
                     columns[x] = interpolateColumn(x);
@@ -717,6 +703,10 @@
                         setTimeout(batchInterpolate, MIN_SLEEP_TIME);
                         return;
                     }
+                }
+                if (myGen !== interpolationGeneration) {
+                    resolve(null);
+                    return;
                 }
                 var date = data[0].date.replace(":00-05:00", "");
                 updateDisplayTime(date);
@@ -731,7 +721,14 @@
     }
 
     function animate(settings, field) {
+        if (!field) return;
+        if (stopAnimation) {
+            stopAnimation();
+            stopAnimation = null;
+        }
         currentField = field; // Set initial field
+        var active = true;
+        var timerId = null;
         var bounds = settings.displayBounds;
         var buckets = settings.styles.map(function() { return []; });
         var particles = [];
@@ -771,6 +768,7 @@
         }
 
         var g = d3.select(FIELD_CANVAS_ID).node().getContext("2d");
+        g.clearRect(0, 0, view.width, view.height);
         g.lineWidth = PARTICLE_LINE_WIDTH;
         g.fillStyle = settings.fadeFillStyle;
 
@@ -795,12 +793,20 @@
             });
         }
 
+        stopAnimation = function() {
+            active = false;
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+        };
+
         (function frame() {
             try {
-                if (settings.animate) {
+                if (active && settings.animate) {
                     evolve();
                     draw();
-                    setTimeout(frame, settings.frameRate);
+                    timerId = setTimeout(frame, settings.frameRate);
                 }
             }
             catch (e) {
@@ -886,28 +892,61 @@
         });
     }
 
+    function handleResize() {
+        var nextView = getViewSize();
+        if (nextView.width === view.width && nextView.height === view.height && nextView.dpr === view.dpr) {
+            return;
+        }
+        if (!globalTopo || !allData || allData.length === 0) {
+            return;
+        }
+
+        view = nextView;
+        clearPoints();
+        sizeLayers(view);
+
+        var activeSlice = [allData[currentIndex]];
+        var newSettings = createSettings(globalTopo);
+        var newMesh = buildMeshes(globalTopo, newSettings);
+        render(newSettings, newMesh).then(function(newMasks) {
+            plotStations(activeSlice, newMesh);
+            return Promise.all([
+                drawOverlay(activeSlice, newSettings, newMasks),
+                interpolateField(activeSlice, newSettings, newMasks)
+            ]);
+        }).then(function(results) {
+            globalOverlay = results[0];
+            if (results[1]) {
+                animate(newSettings, results[1]);
+            }
+        }).catch(report);
+    }
+
     function postInit(settings, field, overlay, topo) {
+        globalOverlay = overlay;
+
         d3.select(SHOW_LOCATION_ID).on("click", function() {
-            plotCurrentPosition(settings.projection);
+            plotCurrentPosition(globalSettings.projection);
         });
 
         d3.select(CLEAR_POINTS_ID).on("click", function(event) {
-            console.log("Clear points clicked!");
             event.stopPropagation();
             clearPoints();
         });
 
         d3.select(DISPLAY_ID).on("click", function(event) {
+            if (!globalSettings || !currentField) return;
             var p = d3.pointer(event, this);
-            var c = settings.projection.invert(p);
+            var c = globalSettings.projection.invert(p);
             var v = currentField(p[0], p[1]); // Use current global field
             if (v[2] >= INVISIBLE) {
                 d3.select(LOCATION_ID).node().textContent = " " + formatCoordinates(c[0], c[1]);
-                var pointDetails = " " + formatVector(v[0]/settings.velocityScale, v[1]/settings.velocityScale);
-                if (overlay) {
-                    pointDetails += " | " + formatOverlayValue(overlay(p[0], p[1]));
+                var pointDetails = " " + formatVector(v[0]/globalSettings.velocityScale, v[1]/globalSettings.velocityScale);
+                if (globalOverlay) {
+                    pointDetails += " | " + formatOverlayValue(globalOverlay(p[0], p[1]));
                 }
-                d3.select(POINT_DETAILS_ID).node().innerHTML = pointDetails;
+                d3.select(POINT_DETAILS_ID).node().textContent = pointDetails;
+                d3.select(CLEAR_POINTS_ID).style("display", "inline-block");
 
                 d3.select(FOREGROUND_SVG_ID).append("circle")
                     .attr("class", "user-point")
@@ -918,7 +957,7 @@
                     .style("stroke", "#0000ff")
                     .style("stroke-width", "2px");
                 d3.select(FOREGROUND_SVG_ID).append("text")
-                    .attr("class", "user-point")
+                    .attr("class", "user-point user-point-label")
                     .attr("x", p[0] + 8)
                     .attr("y", p[1] + 4)
                     .text(pointDetails.trim())
@@ -927,17 +966,67 @@
                     .style("text-shadow", "1px 1px 0 #fff, -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff");
             }
         });
+
+        var resizeTimer = null;
+        window.addEventListener("resize", function() {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(handleResize, 250);
+        });
     }
 
+    // Consolidated startup task DAG (single fetch for topography, parallel with stations/index)
     var topoTask         = loadJson(displayData.topography);
-    
+    var stationsTask     = loadJson(baseDataPath + "stations.json").then(function(data) {
+        stationsData = data;
+        return data;
+    });
+    var dataTask         = Promise.all([loadJson(displayData.samples), stationsTask]).then(function(results) {
+        var index = results[0];
+        dataIndex = index;
+        var startDateStr = displayData.date;
 
+        if (!startDateStr || startDateStr === "") {
+            var now = new Date();
+            var year = now.getFullYear();
+            var month = (now.getMonth() + 1).toString().padStart(2, '0');
+            var day = now.getDate().toString().padStart(2, '0');
+            var todayStr = year + "-" + month + "-" + day;
+
+            if (index[todayStr]) {
+                startDateStr = todayStr;
+            } else if (Object.keys(index).length > 0) {
+                startDateStr = Object.keys(index).sort()[0];
+            } else {
+                startDateStr = todayStr;
+            }
+        }
+
+        return loadDataForDate(startDateStr).then(function(data) {
+            if (!data) throw "Initial data load failed or empty";
+            allData = data;
+
+            var now = Date.now();
+            var closestIndex = 0;
+            var minDiff = Infinity;
+            for (var i = 0; i < allData.length; i++) {
+                var d = allData[i].timestamp;
+                var diff = Math.abs(d - now);
+                if (diff < minDiff) {
+                    minDiff = diff;
+                    closestIndex = i;
+                }
+            }
+            currentIndex = closestIndex;
+            updateDisplayTime(allData[currentIndex].date);
+            return [allData[currentIndex]];
+        });
+    });
 
     var initTask         = Promise.all([true                                 ]).then(apply(init));
-    var settingsTask     = Promise.all([topoTask                             ]).then(apply(createSettings));
+    var settingsTask     = Promise.all([topoTask, initTask                   ]).then(apply(createSettings));
     var meshTask         = Promise.all([topoTask, settingsTask               ]).then(apply(buildMeshes));
     var renderTask       = Promise.all([settingsTask, meshTask               ]).then(apply(render));
-    var plotStationsTask = Promise.all([dataTask, meshTask                   ]).then(apply(plotStations));
+    var plotStationsTask = Promise.all([dataTask, meshTask, renderTask       ]).then(apply(plotStations));
     var overlayTask      = Promise.all([dataTask, settingsTask, renderTask   ]).then(apply(drawOverlay));
     var fieldTask        = Promise.all([dataTask, settingsTask, renderTask   ]).then(apply(interpolateField));
     var animateTask      = Promise.all([settingsTask, fieldTask              ]).then(apply(animate));

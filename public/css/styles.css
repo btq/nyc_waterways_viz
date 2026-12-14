@@ -1,53 +1,49 @@
-html, body, div, span, h4, h5, h6, p, a svg, canvas {
+*, *::before, *::after {
+    box-sizing: border-box;
+}
+
+html, body {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
     margin: 0;
     padding: 0;
     border: 0;
-    font-family: 'Open Sans Condensed',Helvetica,arial,sans-serif;
-    -webkit-font-smoothing: subpixel-antialiased; /* safari disables subpixel antialiasing for some reason */
-}
-
-@media (max-width: 825px), (max-height: 700px) {
-    html, body, div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
-        font-size: 0.8em;
-    }
-}
-
-body {
+    overflow: hidden;
     background: #202020;
-    line-height: 0;
     color: #eee;
+    font-size: 16px;
+    font-family: 'Open Sans Condensed', Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: subpixel-antialiased;
+    -webkit-text-size-adjust: 100%;
 }
 
-.station {
-    fill: #f44;
-}
-
-#warn {
-    margin-top: 25%;
-    margin-left: 2%;
-}
-
-#position {
-    fill: none;
-    stroke: #3aff3a;
-    stroke-width: 1.5;
+div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-family: inherit;
 }
 
 #display {
     cursor: default;
     position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
 }
 
-/* Fill-screen class for fixed size - no stretching on resize */
+/* Full-viewport stacked map & animation layers */
 .fill-screen {
     position: absolute;
     top: 0;
     left: 0;
-    width: 1232px;
-    height: 2000px;
+    width: 100%;
+    height: 100%;
+    display: block;
 }
 
-/* SVG map layer - bottommost, transformed by zoom/pan */
+/* SVG map layer - bottommost */
 #map-svg {
     z-index: 1;
 }
@@ -64,81 +60,159 @@ body {
     pointer-events: none;
 }
 
-/* SVG foreground layer - interactive elements, transformed by zoom/pan */
+/* SVG foreground layer - interactive elements */
 #foreground {
     z-index: 4;
+    pointer-events: none;
 }
 
 #info-panel {
     position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
+    inset: 0;
     pointer-events: none;
     z-index: 5;
 }
 
+/* Compact floating info badge - top-left over land */
 #details {
     position: absolute;
-    top: 3%;
-    left: 2%;
+    top: max(12px, env(safe-area-inset-top));
+    left: max(12px, env(safe-area-inset-left));
+    width: fit-content;
+    max-width: min(260px, calc(100vw - 24px));
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(24, 24, 24, 0.58);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
     pointer-events: auto;
+    line-height: 1.2;
 }
 
-#arrow {
-    position: absolute;
-    bottom: 1%;
-    left: 2%;
-    color: #888;
-    font-size: 1.0em;
+#type {
+    display: none;
 }
 
-#notice {
-    position: absolute;
-    bottom: 4%;
-    right: 1%;
-    font-size: 1.25rem;
+#details h1 {
+    font-size: 1.3rem;
+    font-weight: 300;
+    letter-spacing: 0.02em;
+    line-height: 1.15;
 }
 
-#about {
-    margin-top: 1.25em;
-    padding-bottom: 1em;
-    position: absolute;
-    left: 2%;
+#details h2 {
+    font-size: 1.0rem;
+    font-weight: 300;
+    line-height: 1.25;
+    color: #d8d8d8;
 }
 
-h1, h2 {
-    font-size: 2.4em;
+#details h3 {
+    font-size: 0.9rem;
+    font-weight: 300;
+    line-height: 1.25;
 }
 
-h3 {
-    font-size: 1.5em;
-    line-height: 2.4em;
+#location:empty, #point-details:empty {
+    display: none;
 }
 
-p, span {
-    font-size: 1.75em;
-}
-
-
-.sup {
-    position: relative;
-   	bottom: 0.3em;
-   	font-size: 0.6em;
-}
-
-.sub {
-    position: relative;
-   	top: 0.3em;
-   	font-size: 0.6em;
+#location, #point-details {
+    font-size: 0.9rem;
+    color: #bbb;
 }
 
 a, .text-button {
-    color: #888;
+    color: #9aa;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
 }
 
-/* SVG boundary styling */
+a:hover, a:focus,
+.no-touch .text-button:hover, .no-touch .text-button:focus {
+    color: #fff;
+    transition: color 125ms ease-in;
+}
+
+.text-button:active {
+    color: #fff;
+    transition: color 25ms ease-in;
+}
+
+#clear-points {
+    display: none;
+    margin-top: 5px;
+    padding: 2px 7px;
+    font-size: 0.85rem;
+    line-height: 1.2;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 4px;
+    background: rgba(45, 45, 45, 0.7);
+    color: #ddd;
+}
+
+#clear-points:hover, #clear-points:focus {
+    background: rgba(70, 70, 70, 0.85);
+    border-color: rgba(255, 255, 255, 0.5);
+    color: #fff;
+}
+
+/* Compact floating time controls - bottom-left corner */
+#time-controls {
+    position: absolute;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    left: max(12px, env(safe-area-inset-left));
+    width: fit-content;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(24, 24, 24, 0.58);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    pointer-events: auto;
+}
+
+#time-controls h3 {
+    display: none;
+}
+
+#time-controls .time-row {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 4px;
+}
+
+#time-controls .time-row:last-child {
+    margin-bottom: 0;
+}
+
+#time-controls button {
+    flex: 1 1 auto;
+    min-width: 56px;
+    min-height: 28px;
+    padding: 2px 7px;
+    font-size: 0.85rem;
+    line-height: 1.1;
+    background: rgba(48, 48, 48, 0.75);
+    color: #eee;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 4px;
+    cursor: pointer;
+    font-family: inherit;
+    touch-action: manipulation;
+}
+
+#time-controls button:hover, #time-controls button:focus-visible {
+    background: rgba(75, 75, 75, 0.9);
+    border-color: rgba(255, 255, 255, 0.55);
+    outline: none;
+}
+
+#time-controls button:active {
+    background: rgba(95, 95, 95, 0.95);
+}
+
+/* SVG boundary & marker styling */
 .out-boundary {
     fill: none;
     stroke: #377;
@@ -161,64 +235,51 @@ a, .text-button {
     stroke-width: 1.5;
 }
 
-a:hover, a:focus {
-    color: #fff;
-    transition: color 125ms ease-in;
-    -webkit-transition: color 125ms ease-in;
+.user-point-label {
+    font-size: 0.85rem;
 }
 
-.no-touch .text-button:hover, .no-touch .text-button:focus {
-    color: #fff;
-    transition: color 125ms ease-in;
-    -webkit-transition: color 125ms ease-in;
-    cursor: default;
-}
+/* Phone / compact screens: keep controls small and tucked in corners */
+@media (max-width: 640px), (max-height: 640px) {
+    #details {
+        top: max(8px, env(safe-area-inset-top));
+        left: max(8px, env(safe-area-inset-left));
+        padding: 5px 8px;
+        max-width: calc(100vw - 16px);
+    }
 
-.text-button:active {
-    color: #fff;
-    transition: color 25ms ease-in;
-    -webkit-transition: color 25ms ease-in;
-}
+    #details h1 {
+        font-size: 1.05rem;
+    }
 
-#clear-points {
-    display: block;
-    margin-top: 1.5em;
-    padding: 10px 0;
-    line-height: 1.2em;
-}
+    #details h2 {
+        font-size: 0.85rem;
+    }
 
-/* Time Controls Styling */
-#time-controls h3 {
-    line-height: 1.5em;
-    margin-bottom: 0.5em;
-}
+    #location, #point-details {
+        font-size: 0.8rem;
+    }
 
-#time-controls button {
-    min-width: 48px;
-    min-height: 48px;
-    margin: 2px;
-    padding: 4px 12px;
-    font-size: 1.2em;
-    background: #333;
-    color: #eee;
-    border: 1px solid #555;
-    border-radius: 4px;
-    cursor: pointer;
-    font-family: 'Open Sans Condensed', Helvetica, arial, sans-serif;
-    vertical-align: middle;
-}
+    #clear-points {
+        font-size: 0.78rem;
+        padding: 2px 6px;
+    }
 
-#time-controls button:hover, #time-controls button:focus {
-    background: #444;
-    border-color: #eee;
-    outline: none;
-}
+    #time-controls {
+        bottom: max(8px, env(safe-area-inset-bottom));
+        left: max(8px, env(safe-area-inset-left));
+        padding: 5px 6px;
+    }
 
-#time-controls button:active {
-    background: #555;
-}
+    #time-controls .time-row {
+        gap: 3px;
+        margin-bottom: 3px;
+    }
 
-#time-controls div {
-    line-height: normal;
-    margin-bottom: 4px;
+    #time-controls button {
+        min-width: 48px;
+        min-height: 28px;
+        padding: 2px 6px;
+        font-size: 0.78rem;
+    }
 }
