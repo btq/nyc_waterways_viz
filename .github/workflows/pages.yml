@@ -1,7 +1,7 @@
 name: Deploy NYC Waterways Viz
         on:
           push:
-            branches: [main] # or master
+            branches: [master] # or master
           workflow_dispatch:
         permissions:
           contents: read
