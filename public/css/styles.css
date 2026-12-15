@@ -48,24 +48,20 @@ div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
     display: block;
 }
 
-/* SVG map layer - bottommost */
 #map-svg {
     z-index: 1;
 }
 
-/* Canvas animation layer - above map, screen-space particle animation */
 #field-canvas {
     z-index: 2;
     pointer-events: none;
 }
 
-/* Canvas overlay layer - above animation, color overlays */
 #overlay-canvas {
     z-index: 3;
     pointer-events: none;
 }
 
-/* SVG foreground layer - interactive elements */
 #foreground {
     z-index: 4;
     pointer-events: none;
@@ -84,7 +80,7 @@ div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
     top: max(12px, env(safe-area-inset-top));
     left: max(12px, env(safe-area-inset-left));
     width: fit-content;
-    max-width: min(260px, calc(100vw - 24px));
+    max-width: min(280px, calc(100vw - 24px));
     padding: 6px 10px;
     border-radius: 6px;
     background: rgba(24, 24, 24, 0.58);
@@ -98,15 +94,42 @@ div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
     display: none;
 }
 
+.details-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
 #details h1 {
-    font-size: 1.3rem;
+    font-size: 1.25rem;
     font-weight: 300;
     letter-spacing: 0.02em;
     line-height: 1.15;
 }
 
+#unit-toggle {
+    padding: 1px 6px;
+    font-size: 0.78rem;
+    line-height: 1.3;
+    letter-spacing: 0.03em;
+    background: rgba(60, 120, 140, 0.35);
+    color: #cdeeff;
+    border: 1px solid rgba(130, 215, 240, 0.35);
+    border-radius: 999px;
+    cursor: pointer;
+    font-family: Helvetica, Arial, sans-serif;
+    touch-action: manipulation;
+}
+
+#unit-toggle:hover, #unit-toggle:focus-visible {
+    background: rgba(75, 150, 175, 0.55);
+    border-color: rgba(180, 235, 255, 0.75);
+    color: #fff;
+    outline: none;
+}
+
 #details h2 {
-    font-size: 1.0rem;
+    font-size: 0.98rem;
     font-weight: 300;
     line-height: 1.25;
     color: #d8d8d8;
@@ -122,9 +145,15 @@ div, span, h1, h2, h3, h4, h5, h6, p, a, svg, canvas {
     display: none;
 }
 
-#location, #point-details {
-    font-size: 0.9rem;
-    color: #bbb;
+#location {
+    margin-top: 3px;
+    font-size: 0.88rem;
+    color: #9dd8ea;
+}
+
+#point-details {
+    font-size: 0.92rem;
+    color: #eee;
 }
 
 a, .text-button {
@@ -149,7 +178,7 @@ a:hover, a:focus,
     display: none;
     margin-top: 5px;
     padding: 2px 7px;
-    font-size: 0.85rem;
+    font-size: 0.82rem;
     line-height: 1.2;
     border: 1px solid rgba(255, 255, 255, 0.22);
     border-radius: 4px;
@@ -163,48 +192,55 @@ a:hover, a:focus,
     color: #fff;
 }
 
-/* Compact floating time controls - bottom-left corner */
+/* Compact floating timeline bar - bottom-left corner */
 #time-controls {
     position: absolute;
     bottom: max(12px, env(safe-area-inset-bottom));
     left: max(12px, env(safe-area-inset-left));
-    width: fit-content;
+    width: 280px;
+    max-width: calc(100vw - 72px);
     padding: 6px 8px;
     border-radius: 6px;
-    background: rgba(24, 24, 24, 0.58);
+    background: rgba(24, 24, 24, 0.62);
     backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
     pointer-events: auto;
 }
 
-#time-controls h3 {
-    display: none;
-}
-
 #time-controls .time-row {
     display: flex;
+    align-items: center;
     gap: 4px;
-    margin-bottom: 4px;
 }
 
-#time-controls .time-row:last-child {
-    margin-bottom: 0;
+#time-controls .time-top-row {
+    margin-bottom: 5px;
 }
 
 #time-controls button {
-    flex: 1 1 auto;
-    min-width: 56px;
-    min-height: 28px;
+    min-height: 26px;
     padding: 2px 7px;
-    font-size: 0.85rem;
+    font-size: 0.82rem;
     line-height: 1.1;
-    background: rgba(48, 48, 48, 0.75);
+    background: rgba(48, 48, 48, 0.78);
     color: #eee;
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 4px;
     cursor: pointer;
-    font-family: inherit;
+    font-family: Helvetica, Arial, sans-serif;
     touch-action: manipulation;
+    flex-shrink: 0;
+}
+
+#play-toggle {
+    min-width: 30px;
+    text-align: center;
+}
+
+#play-toggle.playing {
+    background: rgba(65, 155, 185, 0.55);
+    border-color: rgba(155, 230, 255, 0.65);
+    color: #fff;
 }
 
 #time-controls button:hover, #time-controls button:focus-visible {
@@ -217,6 +253,63 @@ a:hover, a:focus,
     background: rgba(95, 95, 95, 0.95);
 }
 
+#date-picker {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 26px;
+    padding: 0 5px;
+    font-size: 0.78rem;
+    font-family: Helvetica, Arial, sans-serif;
+    color: #eee;
+    background: rgba(42, 42, 42, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 4px;
+    color-scheme: dark;
+    touch-action: manipulation;
+}
+
+#date-picker:focus-visible {
+    border-color: rgba(160, 225, 250, 0.7);
+    outline: none;
+}
+
+.slider-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    margin: 0 2px;
+}
+
+#time-slider {
+    width: 100%;
+    height: 16px;
+    margin: 0;
+    accent-color: #7cd4ec;
+    cursor: pointer;
+    touch-action: pan-x;
+}
+
+.time-ticks {
+    position: relative;
+    height: 11px;
+    margin: 1px 6px 0;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.time-ticks span {
+    position: absolute;
+    top: 0;
+    transform: translateX(-50%);
+    font-size: 0.65rem;
+    line-height: 1;
+    font-family: Helvetica, Arial, sans-serif;
+    color: rgba(215, 225, 230, 0.72);
+    white-space: nowrap;
+}
+
 /* Compact floating zoom controls - bottom-right corner */
 #zoom-controls {
     position: absolute;
@@ -227,19 +320,19 @@ a:hover, a:focus,
     gap: 4px;
     padding: 5px;
     border-radius: 6px;
-    background: rgba(24, 24, 24, 0.58);
+    background: rgba(24, 24, 24, 0.62);
     backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
     pointer-events: auto;
 }
 
 #zoom-controls button {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     padding: 0;
-    font-size: 1.15rem;
+    font-size: 1.1rem;
     line-height: 1;
-    background: rgba(48, 48, 48, 0.75);
+    background: rgba(48, 48, 48, 0.78);
     color: #eee;
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 4px;
@@ -275,6 +368,12 @@ a:hover, a:focus,
 
 .station {
     fill: #f44;
+    cursor: pointer;
+}
+
+.station-hit {
+    fill: transparent;
+    cursor: pointer;
 }
 
 #position {
@@ -287,7 +386,7 @@ a:hover, a:focus,
     font-size: 0.85rem;
 }
 
-/* Phone / compact screens: keep controls small and tucked in corners */
+/* Phone / compact screens: keep controls small and tucked cleanly in corners */
 @media (max-width: 640px), (max-height: 640px) {
     #details {
         top: max(8px, env(safe-area-inset-top));
@@ -300,8 +399,13 @@ a:hover, a:focus,
         font-size: 1.05rem;
     }
 
+    #unit-toggle {
+        font-size: 0.72rem;
+        padding: 1px 5px;
+    }
+
     #details h2 {
-        font-size: 0.85rem;
+        font-size: 0.86rem;
     }
 
     #location, #point-details {
@@ -309,26 +413,32 @@ a:hover, a:focus,
     }
 
     #clear-points {
-        font-size: 0.78rem;
+        font-size: 0.75rem;
         padding: 2px 6px;
     }
 
     #time-controls {
         bottom: max(8px, env(safe-area-inset-bottom));
         left: max(8px, env(safe-area-inset-left));
+        width: 264px;
+        max-width: calc(100vw - 60px);
         padding: 5px 6px;
     }
 
-    #time-controls .time-row {
-        gap: 3px;
-        margin-bottom: 3px;
+    #time-controls button {
+        min-height: 26px;
+        padding: 2px 5px;
+        font-size: 0.75rem;
     }
 
-    #time-controls button {
-        min-width: 48px;
-        min-height: 28px;
-        padding: 2px 6px;
-        font-size: 0.78rem;
+    #date-picker {
+        height: 26px;
+        font-size: 0.72rem;
+        padding: 0 3px;
+    }
+
+    .time-ticks span {
+        font-size: 0.6rem;
     }
 
     #zoom-controls {
@@ -339,8 +449,8 @@ a:hover, a:focus,
     }
 
     #zoom-controls button {
-        width: 30px;
-        height: 30px;
-        font-size: 1.05rem;
+        width: 28px;
+        height: 28px;
+        font-size: 1rem;
     }
 }

@@ -16,6 +16,16 @@
     var MAX_ZOOM = 12;
     var IDW_NEIGHBORS = 5;
     var LAND_PENALTY = 100.0; // squared-distance penalty (~10x effective distance across land)
+    var PLAYBACK_MIN_PER_SEC = 60; // 1 simulated hour per real second during timelapse
+
+    var SPEED_UNITS = [
+        { key: "kt",  label: "kt",  factor: 1.0,      decimals: 1 },
+        { key: "mph", label: "mph", factor: 1.15078,  decimals: 1 },
+        { key: "ms",  label: "m/s", factor: 0.514444, decimals: 2 }
+    ];
+    var COMPASS_DIRS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+    var MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
     // Special document elements
     var MAP_SVG_ID = "#map-svg";
@@ -39,6 +49,10 @@
     // Global state
     var eventStore = null;       // Compact binary tidal event store for the full year
     var currentMinute = 0;       // Active wall-clock minute since eventStore.epochUtcMs
+    var lastUiMinute = -1;       // Last integer minute rendered to HUD controls
+    var isPlaying = false;       // Timelapse playback state
+    var currentUnitIdx = 0;      // Index into SPEED_UNITS
+    var lastInspection = null;   // Most recently inspected point/station for live updates
     var currentField = null;     // Active precomputed-weight vector field
     var globalSettings = null;
     var globalMasks = null;
@@ -108,12 +122,28 @@
 
     function formatWallMinute(epochUtcMs, minute) {
         var d = new Date(epochUtcMs + Math.round(minute) * 60000);
+        var dow = DAY_NAMES[d.getUTCDay()];
+        var mon = MONTH_NAMES[d.getUTCMonth()];
+        var da = d.getUTCDate();
+        var hh24 = d.getUTCHours();
+        var mm = String(d.getUTCMinutes()).padStart(2, "0");
+        var ampm = hh24 >= 12 ? "PM" : "AM";
+        var hh12 = hh24 % 12;
+        if (hh12 === 0) hh12 = 12;
+        return dow + ", " + mon + " " + da + " · " + hh12 + ":" + mm + " " + ampm;
+    }
+
+    function formatIsoDatePart(epochUtcMs, minute) {
+        var d = new Date(epochUtcMs + Math.round(minute) * 60000);
         var y = d.getUTCFullYear();
         var mo = String(d.getUTCMonth() + 1).padStart(2, "0");
         var da = String(d.getUTCDate()).padStart(2, "0");
-        var hh = String(d.getUTCHours()).padStart(2, "0");
-        var mm = String(d.getUTCMinutes()).padStart(2, "0");
-        return y + "-" + mo + "-" + da + " " + hh + ":" + mm;
+        return y + "-" + mo + "-" + da;
+    }
+
+    function getMinuteOfDay(epochUtcMs, minute) {
+        var d = new Date(epochUtcMs + Math.round(minute) * 60000);
+        return d.getUTCHours() * 60 + d.getUTCMinutes();
     }
 
     function getViewSize() {
@@ -216,16 +246,65 @@
 
     function updateDisplayMinute(minute) {
         if (!eventStore) return;
-        var displayDate = formatWallMinute(eventStore.epochUtcMs, minute);
-        d3.select(DISPLAY_ID).attr("data-date", displayDate.replace(" ", "T"));
+        var rounded = Math.round(minute);
+        lastUiMinute = rounded;
+        var displayDate = formatWallMinute(eventStore.epochUtcMs, rounded);
+        var isoDate = formatIsoDatePart(eventStore.epochUtcMs, rounded);
+        var mod = getMinuteOfDay(eventStore.epochUtcMs, rounded);
+
+        d3.select(DISPLAY_ID).attr("data-date", isoDate);
         displayStatus(displayDate + " NYC");
+
+        var dateInput = document.getElementById("date-picker");
+        if (dateInput && document.activeElement !== dateInput && dateInput.value !== isoDate) {
+            dateInput.value = isoDate;
+        }
+        var slider = document.getElementById("time-slider");
+        if (slider && +slider.value !== mod) {
+            slider.value = String(mod);
+        }
+    }
+
+    function setPlaying(nextPlaying) {
+        isPlaying = !!nextPlaying;
+        var btn = document.getElementById("play-toggle");
+        if (btn) {
+            btn.innerHTML = isPlaying ? "&#10074;&#10074;" : "&#9654;";
+            btn.classList.toggle("playing", isPlaying);
+            btn.setAttribute("aria-label", isPlaying ? "Pause tidal timelapse" : "Play tidal timelapse");
+        }
     }
 
     function clearPoints() {
+        lastInspection = null;
         d3.select(FOREGROUND_SVG_ID).selectAll(".user-point").remove();
         d3.select(POINT_DETAILS_ID).node().textContent = "";
         d3.select(LOCATION_ID).node().textContent = "";
         d3.select(CLEAR_POINTS_ID).style("display", "none");
+    }
+
+    function refreshInspectionLabels() {
+        var sampleOut = [0, 0, 0];
+        if (lastInspection && currentField) {
+            if (currentField.sample(lastInspection.wx, lastInspection.wy, sampleOut)) {
+                lastInspection.u = sampleOut[0];
+                lastInspection.v = sampleOut[1];
+                var text = " " + formatVector(lastInspection.u, lastInspection.v);
+                if (globalOverlay) {
+                    text += " | " + formatOverlayValue(globalOverlay(lastInspection.wx, lastInspection.wy));
+                }
+                d3.select(POINT_DETAILS_ID).node().textContent = text;
+            }
+        }
+
+        d3.select(FOREGROUND_SVG_ID).selectAll("g.user-point").each(function() {
+            var gNode = d3.select(this);
+            var wx = +this.getAttribute("data-x");
+            var wy = +this.getAttribute("data-y");
+            if (currentField && currentField.sample(wx, wy, sampleOut)) {
+                gNode.select("text.user-point-label").text(formatVector(sampleOut[0], sampleOut[1]));
+            }
+        });
     }
 
     /**
@@ -337,6 +416,13 @@
 
                 eventStore = store;
 
+                // Sync date picker min/max bounds to the loaded dataset
+                var dateInput = document.getElementById("date-picker");
+                if (dateInput) {
+                    dateInput.min = formatIsoDatePart(epochUtcMs, store.startMin);
+                    dateInput.max = formatIsoDatePart(epochUtcMs, store.endMin);
+                }
+
                 // Determine initial minute (explicit data-date or current NYC time, clamped to dataset range)
                 var initialUtcMs = displayData.date ? parseWallTimeToUtcMs(displayData.date) : getNowNycWallUtcMs();
                 if (isNaN(initialUtcMs)) {
@@ -360,13 +446,22 @@
         updateDisplayMinute(currentMinute);
         if (currentField) {
             currentField.updateAtMinute(currentMinute);
+            refreshInspectionLabels();
         }
     }
 
     function updateTime(offsetMinutes) {
         if (!eventStore) return;
-        clearPoints();
+        setPlaying(false);
         setMinute(currentMinute + offsetMinutes);
+    }
+
+    function jumpToNow() {
+        if (!eventStore) return;
+        setPlaying(false);
+        var nowUtcMs = getNowNycWallUtcMs();
+        var m = Math.round((nowUtcMs - eventStore.epochUtcMs) / 60000);
+        setMinute(m);
     }
 
     function createSettings(topo) {
@@ -452,15 +547,66 @@
             d3.select(SAMPLE_LABEL_ID).attr("style", "display: inline").node().textContent = "+ " + overlayType.label;
         }
 
-        // Time control buttons
-        d3.select("#sub-week").on("click", function() { updateTime(-7 * 24 * 60); });
-        d3.select("#add-week").on("click", function() { updateTime(7 * 24 * 60); });
+        // Restore saved speed unit preference
+        try {
+            var savedUnit = localStorage.getItem("nyc_currents_unit");
+            if (savedUnit) {
+                for (var u = 0; u < SPEED_UNITS.length; u++) {
+                    if (SPEED_UNITS[u].key === savedUnit) {
+                        currentUnitIdx = u;
+                        break;
+                    }
+                }
+            }
+        } catch (e) {}
+
+        var unitBtn = document.getElementById("unit-toggle");
+        if (unitBtn) {
+            unitBtn.textContent = SPEED_UNITS[currentUnitIdx].label;
+            unitBtn.addEventListener("click", function(e) {
+                e.stopPropagation();
+                currentUnitIdx = (currentUnitIdx + 1) % SPEED_UNITS.length;
+                unitBtn.textContent = SPEED_UNITS[currentUnitIdx].label;
+                try {
+                    localStorage.setItem("nyc_currents_unit", SPEED_UNITS[currentUnitIdx].key);
+                } catch (err) {}
+                refreshInspectionLabels();
+            });
+        }
+
+        // Time control buttons & scrubber
+        d3.select("#play-toggle").on("click", function() {
+            if (!eventStore) return;
+            setPlaying(!isPlaying);
+        });
+        d3.select("#time-now").on("click", jumpToNow);
         d3.select("#sub-day").on("click", function() { updateTime(-24 * 60); });
         d3.select("#add-day").on("click", function() { updateTime(24 * 60); });
-        d3.select("#sub-hour").on("click", function() { updateTime(-60); });
-        d3.select("#add-hour").on("click", function() { updateTime(60); });
         d3.select("#sub-15").on("click", function() { updateTime(-15); });
         d3.select("#add-15").on("click", function() { updateTime(15); });
+
+        var dateInput = document.getElementById("date-picker");
+        if (dateInput) {
+            dateInput.addEventListener("change", function() {
+                if (!eventStore || !dateInput.value) return;
+                setPlaying(false);
+                var dayUtcMs = parseWallTimeToUtcMs(dateInput.value + "T00:00:00");
+                if (isNaN(dayUtcMs)) return;
+                var mod = getMinuteOfDay(eventStore.epochUtcMs, currentMinute);
+                var targetMin = Math.round((dayUtcMs - eventStore.epochUtcMs) / 60000) + mod;
+                setMinute(targetMin);
+            });
+        }
+
+        var slider = document.getElementById("time-slider");
+        if (slider) {
+            slider.addEventListener("input", function() {
+                if (!eventStore) return;
+                setPlaying(false);
+                var currentDayStart = Math.floor(Math.round(currentMinute) / 1440) * 1440;
+                setMinute(currentDayStart + (+slider.value));
+            });
+        }
     }
 
     function buildMeshes(topo, settings) {
@@ -574,6 +720,7 @@
 
         var proj = globalSettings.projection;
         var r = 2.2 / Math.sqrt(currentTransform.k);
+        var hitR = 9 / Math.sqrt(currentTransform.k);
         var pts = [];
         store.stations.forEach(function(st) {
             var p = proj(st.coordinates);
@@ -582,15 +729,31 @@
             }
         });
 
-        stationGroup.selectAll("circle.station")
+        var stationNodes = stationGroup.selectAll("g.station-node")
             .data(pts)
             .enter()
-            .append("circle")
+            .append("g")
+            .attr("class", "station-node")
+            .on("click", function(event, d) {
+                if (event.defaultPrevented) return;
+                event.stopPropagation();
+                var label = d.name + (d.depth && d.depth !== "Unknown" ? " · " + d.depth : "");
+                inspectWorldPoint(d.x, d.y, label);
+            });
+
+        stationNodes.append("circle")
+            .attr("class", "station-hit")
+            .attr("cx", function(d) { return d.x; })
+            .attr("cy", function(d) { return d.y; })
+            .attr("r", hitR);
+
+        stationNodes.append("circle")
             .attr("class", "station")
             .attr("cx", function(d) { return d.x; })
             .attr("cy", function(d) { return d.y; })
-            .attr("r", r)
-            .append("title")
+            .attr("r", r);
+
+        stationNodes.append("title")
             .text(function(d) {
                 return d.name + (d.depth && d.depth !== "Unknown" ? " (" + d.depth + ")" : "");
             });
@@ -623,8 +786,11 @@
 
     function formatVector(u, v) {
         var d = ((Math.atan2(-u, v) / τ * 360 + 180) % 360 + 360) % 360;
-        var m = Math.sqrt(u * u + v * v);
-        return d.toFixed(0) + "º @ " + m.toFixed(1) + " knots";
+        var compass = COMPASS_DIRS[Math.round(d / 22.5) % 16];
+        var knots = Math.sqrt(u * u + v * v);
+        var unit = SPEED_UNITS[currentUnitIdx];
+        var converted = knots * unit.factor;
+        return d.toFixed(0) + "º " + compass + " @ " + converted.toFixed(unit.decimals) + " " + unit.label;
     }
 
     function formatOverlayValue(v) {
@@ -1064,6 +1230,20 @@
             lastTime = now;
             if (dt <= 0) return;
 
+            // Smooth timelapse playback: advance simulated NYC time at 60 FPS
+            if (isPlaying && eventStore && currentField) {
+                currentMinute += dt * PLAYBACK_MIN_PER_SEC;
+                if (currentMinute > eventStore.endMin) {
+                    currentMinute = eventStore.startMin;
+                }
+                currentField.updateAtMinute(currentMinute);
+                var roundedMin = Math.round(currentMinute);
+                if (roundedMin !== lastUiMinute) {
+                    updateDisplayMinute(roundedMin);
+                    refreshInspectionLabels();
+                }
+            }
+
             var t = currentTransform;
             var k = t.k;
             var tx = t.x;
@@ -1187,7 +1367,9 @@
 
         // Keep station dots and user markers crisp at all zoom levels
         var stationR = 2.2 / Math.sqrt(t.k);
+        var stationHitR = 9 / Math.sqrt(t.k);
         d3.select(MAP_SVG_ID).selectAll("circle.station").attr("r", stationR);
+        d3.select(MAP_SVG_ID).selectAll("circle.station-hit").attr("r", stationHitR);
         d3.select(MAP_SVG_ID).selectAll(POSITION_ID).attr("r", 5 / Math.sqrt(t.k));
 
         d3.select(FOREGROUND_SVG_ID).selectAll("g.user-point").attr("transform", function() {
@@ -1276,6 +1458,49 @@
         }).catch(report);
     }
 
+    var inspectOut = [0, 0, 0];
+    function inspectWorldPoint(wx, wy, customLabel) {
+        if (!globalSettings || !currentField || !globalMasks) return;
+        if (!globalMasks.fieldMask(wx, wy) || !currentField.sample(wx, wy, inspectOut)) {
+            return;
+        }
+
+        var c = globalSettings.projection.invert([wx, wy]);
+        var locationText = customLabel || formatCoordinates(c[0], c[1]);
+        var pointDetails = formatVector(inspectOut[0], inspectOut[1]);
+        if (globalOverlay) {
+            pointDetails += " | " + formatOverlayValue(globalOverlay(wx, wy));
+        }
+
+        lastInspection = { wx: wx, wy: wy, u: inspectOut[0], v: inspectOut[1], label: locationText };
+        d3.select(LOCATION_ID).node().textContent = locationText;
+        d3.select(POINT_DETAILS_ID).node().textContent = pointDetails;
+        d3.select(CLEAR_POINTS_ID).style("display", "inline-block");
+
+        // Anchor marker in world coordinates, inverse-scaled so size stays crisp at any zoom
+        var marker = ensureZoomGroup(FOREGROUND_SVG_ID)
+            .append("g")
+            .attr("class", "user-point")
+            .attr("data-x", wx)
+            .attr("data-y", wy)
+            .attr("transform", "translate(" + wx + "," + wy + ") scale(" + (1 / currentTransform.k) + ")");
+
+        marker.append("circle")
+            .attr("r", 4)
+            .style("fill", "none")
+            .style("stroke", customLabel ? "#ff7766" : "#4df")
+            .style("stroke-width", "2px");
+
+        marker.append("text")
+            .attr("class", "user-point-label")
+            .attr("x", 8)
+            .attr("y", 4)
+            .text(pointDetails.trim())
+            .style("fill", "#fff")
+            .style("font-weight", "bold")
+            .style("text-shadow", "0 1px 3px #000, 0 0 6px #000");
+    }
+
     function postInit(settings, field, overlay, topo) {
         globalOverlay = overlay;
         setupZoom();
@@ -1289,48 +1514,11 @@
             clearPoints();
         });
 
-        var sampleOut = [0, 0, 0];
         d3.select(DISPLAY_ID).on("click", function(event) {
             if (event.defaultPrevented) return; // Ignore end of pan drag
-            if (!globalSettings || !currentField || !globalMasks) return;
-
             var sp = d3.pointer(event, this);
             var wp = currentTransform.invert(sp);
-            if (!globalMasks.fieldMask(wp[0], wp[1]) || !currentField.sample(wp[0], wp[1], sampleOut)) {
-                return;
-            }
-
-            var c = globalSettings.projection.invert(wp);
-            d3.select(LOCATION_ID).node().textContent = " " + formatCoordinates(c[0], c[1]);
-            var pointDetails = " " + formatVector(sampleOut[0], sampleOut[1]);
-            if (globalOverlay) {
-                pointDetails += " | " + formatOverlayValue(globalOverlay(wp[0], wp[1]));
-            }
-            d3.select(POINT_DETAILS_ID).node().textContent = pointDetails;
-            d3.select(CLEAR_POINTS_ID).style("display", "inline-block");
-
-            // Anchor marker in world coordinates, inverse-scaled so size stays crisp at any zoom
-            var marker = ensureZoomGroup(FOREGROUND_SVG_ID)
-                .append("g")
-                .attr("class", "user-point")
-                .attr("data-x", wp[0])
-                .attr("data-y", wp[1])
-                .attr("transform", "translate(" + wp[0] + "," + wp[1] + ") scale(" + (1 / currentTransform.k) + ")");
-
-            marker.append("circle")
-                .attr("r", 4)
-                .style("fill", "none")
-                .style("stroke", "#4df")
-                .style("stroke-width", "2px");
-
-            marker.append("text")
-                .attr("class", "user-point-label")
-                .attr("x", 8)
-                .attr("y", 4)
-                .text(pointDetails.trim())
-                .style("fill", "#fff")
-                .style("font-weight", "bold")
-                .style("text-shadow", "0 1px 3px #000, 0 0 6px #000");
+            inspectWorldPoint(wp[0], wp[1], null);
         });
 
         var resizeTimer = null;
