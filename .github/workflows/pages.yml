@@ -1,0 +1,27 @@
+name: Deploy NYC Waterways Viz
+        on:
+          push:
+            branches: [main] # or master
+          workflow_dispatch:
+        permissions:
+          contents: read
+          pages: write
+          id-token: write
+        jobs:
+          deploy:
+            environment:
+              name: github-pages
+              url: ${{ steps.deployment.outputs.page_url }}
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@v4
+              - name: Stage web assets only
+                run: |
+                  mkdir -p _site
+                  cp -r index.html css js data _site/
+                  touch _site/.nojekyll
+              - uses: actions/upload-pages-artifact@v3
+                with:
+                  path: _site
+              - id: deployment
+                uses: actions/deploy-pages@v4
