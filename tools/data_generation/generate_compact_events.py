@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
 Builds compact tidal event assets for client-side cosine interpolation:
-  - public/data/currents/stations.json  (station metadata, directions, binary offsets)
-  - public/data/currents/events_2026.bin (Uint16 delta-minutes + Int16 signed speeds x 100)
+  - public/data/currents/stations.json
+  - public/data/currents/events_<START>[_<END>].bin (Uint16 delta-minutes + Int16 signed speeds x 100)
 
-Uses only the Python standard library and runs in < 1 second.
+Automatically combines currents_fact.csv and any currents_fact_<YEAR>.csv files found
+in tools/data_generation/ (or explicit --inputs), deduplicating and sorting chronologically.
+Uses only the Python standard library and runs in ~1 second.
 """
 
+import argparse
 import csv
+import glob
 import json
 import os
 import struct
@@ -16,7 +20,6 @@ from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DIMS_PATH = os.path.join(SCRIPT_DIR, "stations_dim.csv")
-FACTS_PATH = os.path.join(SCRIPT_DIR, "currents_fact.csv")
 OUTPUT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", "public", "data", "currents"))
 
 SPEED_SCALE = 100
@@ -28,7 +31,26 @@ def parse_direction(dir_str):
     return None
 
 
+def discover_fact_files():
+    files = []
+    base_csv = os.path.join(SCRIPT_DIR, "currents_fact.csv")
+    if os.path.exists(base_csv):
+        files.append(base_csv)
+    for path in sorted(glob.glob(os.path.join(SCRIPT_DIR, "currents_fact_*.csv"))):
+        if path not in files:
+            files.append(path)
+    return files
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Pack NOAA tidal event CSVs into compact binary assets.")
+    parser.add_argument("--inputs", nargs="+", default=None, help="Explicit currents_fact CSV file(s)")
+    args = parser.parse_args()
+
+    fact_files = args.inputs if args.inputs else discover_fact_files()
+    if not fact_files:
+        raise RuntimeError("No currents_fact*.csv files found.")
+
     # 1. Load station dimensions
     dims = {}
     with open(DIMS_PATH, newline="", encoding="utf-8") as f:
@@ -44,41 +66,44 @@ def main():
                 "ebbDir": parse_direction(row["mean_ebb_dir"]),
             }
 
-    # 2. Load raw tidal events grouped by station
-    events_by_station = defaultdict(list)
+    # 2. Load raw tidal events across all fact CSVs, deduplicating by (station_id, datetime)
+    events_by_station = defaultdict(dict)
     min_dt = None
     max_dt = None
 
-    with open(FACTS_PATH, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            sid = row["station_id"].strip()
-            if sid not in dims:
-                continue
-            dt = datetime.strptime(f"{row['date'].strip()} {row['time'].strip()}", "%Y-%m-%d %H:%M")
-            event_type = row["event"].strip().lower()
-            raw_speed = row["speed_knots"].strip()
+    for fact_path in fact_files:
+        print(f"Reading {os.path.basename(fact_path)}...")
+        with open(fact_path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                sid = row["station_id"].strip()
+                if sid not in dims:
+                    continue
+                dt = datetime.strptime(f"{row['date'].strip()} {row['time'].strip()}", "%Y-%m-%d %H:%M")
+                event_type = row["event"].strip().lower()
+                raw_speed = row["speed_knots"].strip()
 
-            if event_type == "slack" or raw_speed in ("-", ""):
-                signed_speed = 0.0
-            elif event_type == "flood":
-                signed_speed = abs(float(raw_speed))
-            elif event_type == "ebb":
-                signed_speed = -abs(float(raw_speed))
-            else:
-                signed_speed = 0.0
+                if event_type == "slack" or raw_speed in ("-", ""):
+                    signed_speed = 0.0
+                elif event_type == "flood":
+                    signed_speed = abs(float(raw_speed))
+                elif event_type == "ebb":
+                    signed_speed = -abs(float(raw_speed))
+                else:
+                    signed_speed = 0.0
 
-            events_by_station[sid].append((dt, signed_speed))
-            if min_dt is None or dt < min_dt:
-                min_dt = dt
-            if max_dt is None or dt > max_dt:
-                max_dt = dt
+                events_by_station[sid][dt] = signed_speed
+                if min_dt is None or dt < min_dt:
+                    min_dt = dt
+                if max_dt is None or dt > max_dt:
+                    max_dt = dt
 
     if min_dt is None:
-        raise RuntimeError("No events found in currents_fact.csv")
+        raise RuntimeError("No events found in input CSVs")
 
     epoch_dt = datetime(min_dt.year, 1, 1, 0, 0, 0)
-    year = epoch_dt.year
-    events_filename = f"events_{year}.bin"
+    start_year = min_dt.year
+    end_year = max_dt.year
+    events_filename = f"events_{start_year}.bin" if start_year == end_year else f"events_{start_year}_{end_year}.bin"
 
     # 3. Pack delta-encoded Uint16 minutes and Int16 signed speeds (SoA layout)
     stations_out = []
@@ -88,11 +113,11 @@ def main():
 
     for sid in sorted(dims.keys()):
         st = dims[sid]
-        evs = events_by_station.get(sid)
-        if not evs or st["floodDir"] is None or st["ebbDir"] is None:
+        ev_map = events_by_station.get(sid)
+        if not ev_map or st["floodDir"] is None or st["ebbDir"] is None:
             continue
 
-        evs.sort(key=lambda item: item[0])
+        evs = sorted(ev_map.items(), key=lambda item: item[0])
         first_min = int((evs[0][0] - epoch_dt).total_seconds() // 60)
         prev_min = first_min
 
@@ -143,6 +168,7 @@ def main():
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, separators=(",", ":"))
 
+    print(f"Range: {min_dt} -> {max_dt}")
     print(f"Wrote {len(stations_out)} active stations -> {json_path} ({os.path.getsize(json_path):,} bytes)")
     print(f"Wrote {total_events:,} events -> {bin_path} ({os.path.getsize(bin_path):,} bytes)")
 

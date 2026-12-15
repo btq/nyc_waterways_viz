@@ -14,7 +14,7 @@ This visualization renders thousands of animated particles tracing the speed and
 *   **Smooth 60 FPS HiDPI Animation:** `requestAnimationFrame` particle system using flat TypedArrays, RK2 (midpoint) streamline advection, frame-rate-independent trail fading, and a maritime speed color ramp.
 *   **Desktop & Mobile Responsive:** Full-bleed viewport layout with HiDPI canvas scaling, compact non-overlapping corner HUD overlays, and automatic resize/orientation handling.
 *   **Zoom & Pan:** `d3.zoom()` (1×–12×) with mouse wheel, click-drag, double-click, mobile pinch-zoom/pan, compact `+` / `−` / `↺` buttons, crisp non-scaling SVG shorelines, and viewport-aware particle spawning.
-*   **Compact Full-Year Binary Data:** All 365 days of 2026 tidal events (149,595 events across 53 active NOAA stations) packed into ~600 KB raw (~211 KB gzipped) with zero extra fetches when changing dates.
+*   **Compact Multi-Year Binary Data:** Two full years (2026–2027, 299,328 tidal events across 53 active NOAA stations) packed into ~1.14 MB raw (~402 KB gzipped) with seamless scrubbing across New Year's Eve and zero extra fetches when changing dates.
 *   **Instant Time Scrubbing & Timelapse:** Precomputed spatial IDW weights update the vector field in `< 1 ms`, enabling a continuous 24-hour slider (with `6am`/`12pm`/`6pm` ticks), a date picker, a **Now** (NYC time) button, and **Play/Pause** timelapse playback at 1 simulated hour/second.
 *   **Point & Station Inspection + Units Toggle:** Tap any water point or red NOAA station marker to see live bearing, compass direction, speed, and station metadata—with a persistent **`kt` / `mph` / `m/s`** toggle that updates all labels in real time.
 
@@ -28,9 +28,9 @@ The base map is a custom TopoJSON derived from US Census Bureau TIGER/Line Area 
 
 Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Flood**, **Max Ebb**) across 53 active harbor stations (excluding "Weak and variable" stations from interpolation).
 
-*   **Offline Packing (`generate_compact_events.py`):** Instead of storing pre-sampled 15-minute snapshots, the pure-Python stdlib script packs raw tidal events from `stations_dim.csv` and `currents_fact.csv` into:
+*   **Offline Packing (`generate_compact_events.py`):** Instead of storing pre-sampled 15-minute snapshots, the pure-Python stdlib script combines `stations_dim.csv` and all `currents_fact*.csv` files into:
     *   `public/data/currents/stations.json` (~9.6 KB): station names, depths, coordinates, mean flood/ebb directions, and binary array offsets.
-    *   `public/data/currents/events_2026.bin` (~598 KB raw / ~211 KB gzipped): little-endian Structure-of-Arrays binary containing `Uint16` delta-minutes between consecutive events followed by `Int16` signed speeds (`speed_knots × 100`, positive = flood, negative = ebb, 0 = slack).
+    *   `public/data/currents/events_2026_2027.bin` (~1.14 MB raw / ~402 KB gzipped): little-endian Structure-of-Arrays binary containing `Uint16` delta-minutes between consecutive events followed by `Int16` signed speeds (`speed_knots × 100`, positive = flood, negative = ebb, 0 = slack).
 *   **Client-Side Cosine Interpolation:** On load, the browser decodes the binary file into flat `Int32Array` / `Float32Array` buffers and evaluates any continuous NYC wall-clock timestamp (timezone- and DST-safe via UTC wall-clock minutes) using binary search + sinusoidal cosine interpolation:
     $$ v(t) = \frac{v_{start} - v_{end}}{2} \cos(\pi \cdot t_{ratio}) + \frac{v_{start} + v_{end}}{2} $$
 
@@ -67,9 +67,13 @@ Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Floo
     *(To test on a phone over the same Wi-Fi network, add `--bind 0.0.0.0` and open `http://<your-computer-local-ip>:8000`.)*
 3.  Open **http://localhost:8000** in your browser.
 
-### Regenerating Tidal Event Data
+### Adding Future Years & Regenerating Data
 
-*   To rebuild `public/data/currents/stations.json` and `public/data/currents/events_2026.bin` from `tools/data_generation/stations_dim.csv` and `currents_fact.csv` (uses only the Python standard library):
+*   To fetch a new year of NOAA predictions for all 53 active stations (uses only the Python standard library; preserves hand-tuned water coordinates in `stations_dim.csv`):
+    ```bash
+    python3 tools/data_generation/fetch_noaa_year.py --year 2028
+    ```
+*   To rebuild `public/data/currents/stations.json` and the combined multi-year `events_*.bin` from `tools/data_generation/stations_dim.csv` and `currents_fact*.csv`:
     ```bash
     python3 tools/data_generation/generate_compact_events.py
     ```
@@ -77,7 +81,6 @@ Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Floo
     ```bash
     python3 tools/data_generation/generate_geodesic_weights.py
     ```
-*   To scrape fresh NOAA predictions for future years, see the scraping scripts and notebook in `tools/data_generation/` (`beautifulsoup4`, `requests`, `pandas`, `numpy`).
 
 ## Directory Structure
 
@@ -85,8 +88,8 @@ Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Floo
     *   `index.html`: App shell, viewport configuration, and floating HUD controls.
     *   `css/styles.css`: Full-viewport responsive styles for desktop and mobile.
     *   `js/currents.js`: Compact binary event loader, precomputed IDW weight grid, 60 FPS Canvas particle engine, and `d3.zoom()` interaction.
-    *   `data/`: TopoJSON harbor maps and compact current assets (`stations.json`, `events_2026.bin`).
-*   `tools/data_generation/`: NOAA scraping scripts, station/event CSVs, and `generate_compact_events.py`.
+    *   `data/`: TopoJSON harbor maps and compact current assets (`stations.json`, `events_2026_2027.bin`, `weights_grid.bin`).
+*   `tools/data_generation/`: NOAA fetchers (`fetch_noaa_year.py`), station/event CSVs, `generate_compact_events.py`, and `generate_geodesic_weights.py`.
 
 ## License
 

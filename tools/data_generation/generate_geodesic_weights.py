@@ -33,8 +33,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
 TOPO_PATH = os.path.join(REPO_ROOT, "public", "data", "nyc_water_topo.json")
 STATIONS_PATH = os.path.join(REPO_ROOT, "public", "data", "currents", "stations.json")
-EVENTS_PATH = os.path.join(REPO_ROOT, "public", "data", "currents", "events_2026.bin")
-OUTPUT_BIN_PATH = os.path.join(REPO_ROOT, "public", "data", "currents", "weights_grid.bin")
+CURRENTS_DIR = os.path.join(REPO_ROOT, "public", "data", "currents")
+OUTPUT_BIN_PATH = os.path.join(CURRENTS_DIR, "weights_grid.bin")
 DEFAULT_VIZ_DIR = os.path.join(SCRIPT_DIR, "debug_viz")
 
 MAGIC = b"NYCW"
@@ -599,9 +599,10 @@ def render_debug_visualizations(
     d4.text((14, 28), "Each color = #1 highest-weight station by swimming distance", fill=(185, 205, 215))
     img4.save(os.path.join(viz_dir, "04_dominant_station_zones.png"))
 
-    # 5. Sample flow vector field rendered from events_2026.bin (peak flood/ebb check)
-    if os.path.exists(EVENTS_PATH):
-        with open(EVENTS_PATH, "rb") as f:
+    # 5. Sample flow vector field rendered from the active events binary (peak flood/ebb check)
+    events_path = os.path.join(CURRENTS_DIR, meta.get("eventsFile", "events_2026.bin"))
+    if os.path.exists(events_path):
+        with open(events_path, "rb") as f:
             raw_ev = f.read()
         total_ev = meta["totalEvents"]
         deltas = struct.unpack(f"<{total_ev}H", raw_ev[:total_ev * 2])
