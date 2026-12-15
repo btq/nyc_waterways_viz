@@ -10,12 +10,9 @@
     "use strict";
 
     var τ = 2 * Math.PI;
-    var MAX_TASK_TIME = 40;   // yield budget during one-time weight grid build (ms)
     var MIN_SLEEP_TIME = 16;  // yield sleep (ms)
     var PARTICLE_LINE_WIDTH = 1.25;
     var MAX_ZOOM = 12;
-    var IDW_NEIGHBORS = 5;
-    var LAND_PENALTY = 100.0; // squared-distance penalty (~10x effective distance across land)
     var PLAYBACK_MIN_PER_SEC = 60; // 1 simulated hour per real second during timelapse
 
     var SPEED_UNITS = [
@@ -48,6 +45,7 @@
 
     // Global state
     var eventStore = null;       // Compact binary tidal event store for the full year
+    var weightsStore = null;     // Precomputed offline geodesic water-distance weight grid
     var currentMinute = 0;       // Active wall-clock minute since eventStore.epochUtcMs
     var lastUiMinute = -1;       // Last integer minute rendered to HUD controls
     var isPlaying = false;       // Timelapse playback state
@@ -59,7 +57,6 @@
     var globalTopo = null;
     var globalOverlay = null;
     var stopAnimation = null;
-    var gridBuildGeneration = 0;
 
     // Zoom & pan state
     var currentTransform = d3.zoomIdentity;
@@ -69,6 +66,7 @@
     var displayData = {
         topography: d3.select(DISPLAY_ID).attr("data-topography"),
         samples: d3.select(DISPLAY_ID).attr("data-samples"),
+        weights: d3.select(DISPLAY_ID).attr("data-weights"),
         type: d3.select(DISPLAY_ID).attr("data-type"),
         date: d3.select(DISPLAY_ID).attr("data-date")
     };
@@ -801,280 +799,274 @@
     }
 
     /**
-     * Precomputes static land-aware IDW weights on a regular grid once per viewport size.
-     * Any timestamp across the entire year updates the field in <1ms via updateAtMinute().
+     * Loads the offline-precomputed geodesic water-distance IDW weight grid (weights_grid.bin).
      */
-    function buildFieldGrid(store, settings, masks) {
-        var myGen = ++gridBuildGeneration;
-        log.time("precomputing weight grid");
-
-        return new Promise(function(resolve, reject) {
-            if (!store || !store.stations || store.stations.length < IDW_NEIGHBORS) {
-                return reject("Not enough active stations");
+    function loadWeightsGrid(url) {
+        log.time("loading geodesic weight grid");
+        return loadArrayBuffer(url).then(function(buf) {
+            var dv = new DataView(buf);
+            var magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+            if (magic !== "NYCW") {
+                throw new Error("Invalid weights_grid.bin header: " + magic);
             }
+            var version = dv.getUint8(4);
+            var k = dv.getUint8(5);
+            var cols = dv.getUint16(6, true);
+            var rows = dv.getUint16(8, true);
+            var waterCount = dv.getUint32(12, true);
+            var bbox = [
+                dv.getFloat32(16, true),
+                dv.getFloat32(20, true),
+                dv.getFloat32(24, true),
+                dv.getFloat32(28, true)
+            ];
 
-            var bounds = settings.displayBounds;
-            var step = settings.gridStep;
-            var cols = Math.ceil(bounds.width / step) + 1;
-            var rows = Math.ceil(bounds.height / step) + 1;
             var totalCells = cols * rows;
+            var bitsetLen = (totalCells + 7) >> 3;
+            var bitset = new Uint8Array(buf, 32, bitsetLen);
+            var neighborIdx = new Uint8Array(buf, 32 + bitsetLen, waterCount * k);
+            var neighborWeightU8 = new Uint8Array(buf, 32 + bitsetLen + waterCount * k, waterCount * k);
 
-            var stations = store.stations;
-            var stationCount = stations.length;
-            var sxArr = new Float32Array(stationCount);
-            var syArr = new Float32Array(stationCount);
-            for (var s = 0; s < stationCount; s++) {
-                var pt = settings.projection(stations[s].coordinates);
-                sxArr[s] = pt ? pt[0] : -1e6;
-                syArr[s] = pt ? pt[1] : -1e6;
-            }
-
-            // Identify water cells in fieldMask and displayMask
             var gridValid = new Uint8Array(totalCells);
-            var waterCellsList = [];
-            var displayCellsList = [];
-
-            for (var gy = 0; gy < rows; gy++) {
-                var wy = bounds.y + gy * step;
-                var rowOffset = gy * cols;
-                for (var gx = 0; gx < cols; gx++) {
-                    var wx = bounds.x + gx * step;
-                    if (masks.fieldMask(wx, wy)) {
-                        var gi = rowOffset + gx;
-                        gridValid[gi] = 1;
-                        waterCellsList.push(gi);
-                        if (masks.displayMask(wx, wy)) {
-                            displayCellsList.push(gi);
-                        }
-                    }
-                }
-            }
-
-            var waterCount = waterCellsList.length;
-            var waterCellGridIdx = new Int32Array(waterCellsList);
-            var displayWaterCells = new Int32Array(displayCellsList);
-            var neighborIdx = new Uint8Array(waterCount * IDW_NEIGHBORS);
-            var neighborWeight = new Float32Array(waterCount * IDW_NEIGHBORS);
-
-            var rayStep = Math.max(3, Math.min(6, Math.round(bounds.height / 220)));
-            var fieldMask = masks.fieldMask;
-
-            function landPenalty(x0, y0, x1, y1) {
-                var dx = x1 - x0;
-                var dy = y1 - y0;
-                var dist = Math.sqrt(dx * dx + dy * dy);
-                if (dist < rayStep) return 1.0;
-
-                var steps = Math.floor(dist / rayStep);
-                var sx = dx / steps;
-                var sy = dy / steps;
-                var cx = x0;
-                var cy = y0;
-                for (var i = 1; i < steps; i++) {
-                    cx += sx;
-                    cy += sy;
-                    if (!fieldMask(cx, cy)) {
-                        return LAND_PENALTY;
-                    }
-                }
-                return 1.0;
-            }
-
-            // Scratch top-K arrays (zero allocations in inner loop)
-            var topD2 = new Float64Array(IDW_NEIGHBORS);
-            var topIdx = new Int32Array(IDW_NEIGHBORS);
+            var waterCellGridIdx = new Int32Array(waterCount);
             var wi = 0;
-
-            function computeCellWeights(cellIdx) {
-                var gi = waterCellGridIdx[cellIdx];
-                var gx = gi % cols;
-                var gy = (gi - gx) / cols;
-                var wx = bounds.x + gx * step;
-                var wy = bounds.y + gy * step;
-
-                for (var k = 0; k < IDW_NEIGHBORS; k++) {
-                    topD2[k] = Infinity;
-                    topIdx[k] = 0;
-                }
-                var worstSlot = 0;
-                var worstD2 = Infinity;
-
-                for (var j = 0; j < stationCount; j++) {
-                    var dx = wx - sxArr[j];
-                    var dy = wy - syArr[j];
-                    var d2 = dx * dx + dy * dy;
-
-                    // Exact lower-bound prune: since landPenalty >= 1, raw d2 >= worstD2 can never enter top-K
-                    if (d2 >= worstD2) continue;
-
-                    var pd2 = d2 < 1e-6 ? 0 : d2 * landPenalty(wx, wy, sxArr[j], syArr[j]);
-                    if (pd2 < worstD2) {
-                        topD2[worstSlot] = pd2;
-                        topIdx[worstSlot] = j;
-
-                        worstSlot = 0;
-                        worstD2 = topD2[0];
-                        for (var m = 1; m < IDW_NEIGHBORS; m++) {
-                            if (topD2[m] > worstD2) {
-                                worstD2 = topD2[m];
-                                worstSlot = m;
-                            }
-                        }
-                    }
-                }
-
-                var base = cellIdx * IDW_NEIGHBORS;
-                var exactSlot = -1;
-                for (var k2 = 0; k2 < IDW_NEIGHBORS; k2++) {
-                    if (topD2[k2] === 0) {
-                        exactSlot = k2;
-                        break;
-                    }
-                }
-
-                if (exactSlot >= 0) {
-                    for (var k3 = 0; k3 < IDW_NEIGHBORS; k3++) {
-                        neighborIdx[base + k3] = topIdx[k3];
-                        neighborWeight[base + k3] = (k3 === exactSlot) ? 1.0 : 0.0;
-                    }
-                } else {
-                    var wSum = 0;
-                    for (var k4 = 0; k4 < IDW_NEIGHBORS; k4++) {
-                        var w = 1.0 / topD2[k4];
-                        neighborIdx[base + k4] = topIdx[k4];
-                        neighborWeight[base + k4] = w;
-                        wSum += w;
-                    }
-                    if (wSum > 0) {
-                        var invSum = 1.0 / wSum;
-                        for (var k5 = 0; k5 < IDW_NEIGHBORS; k5++) {
-                            neighborWeight[base + k5] *= invSum;
-                        }
-                    }
+            for (var i = 0; i < totalCells; i++) {
+                if ((bitset[i >> 3] & (1 << (i & 7))) !== 0) {
+                    gridValid[i] = 1;
+                    waterCellGridIdx[wi++] = i;
                 }
             }
 
-            // Grid velocity buffers (raw knots)
-            var gridU = new Float32Array(totalCells);
-            var gridV = new Float32Array(totalCells);
-            var stationU = new Float32Array(stationCount);
-            var stationV = new Float32Array(stationCount);
+            var ws = {
+                version: version,
+                k: k,
+                cols: cols,
+                rows: rows,
+                totalCells: totalCells,
+                waterCount: waterCount,
+                bbox: bbox,
+                gridValid: gridValid,
+                waterCellGridIdx: waterCellGridIdx,
+                neighborIdx: neighborIdx,
+                neighborWeightU8: neighborWeightU8
+            };
+            weightsStore = ws;
+            log.timeEnd("loading geodesic weight grid");
+            return ws;
+        });
+    }
 
-            function updateAtMinute(tMin) {
-                store.evaluateVectors(tMin, stationU, stationV);
+    /**
+     * Fits a 6-term quadratic map from projected world (wx, wy) -> geodesic grid (fx, fy).
+     * Exact to < 0.001 grid cells across NYC Harbor with zero trig per lookup.
+     */
+    function fitWorldToGrid(projection, bbox, cols, rows) {
+        var lng0 = bbox[0], lat0 = bbox[1], lng1 = bbox[2], lat1 = bbox[3];
+        var ATA = [], ATgx = [], ATgy = [];
+        for (var r = 0; r < 6; r++) {
+            ATA.push([0, 0, 0, 0, 0, 0]);
+            ATgx.push(0);
+            ATgy.push(0);
+        }
 
+        for (var iy = 0; iy < 3; iy++) {
+            for (var ix = 0; ix < 3; ix++) {
+                var u = ix * 0.5;
+                var v = iy * 0.5;
+                var p = projection([lng0 + u * (lng1 - lng0), lat1 - v * (lat1 - lat0)]);
+                var x = p[0], y = p[1];
+                var gx = u * (cols - 1);
+                var gy = v * (rows - 1);
+                var f = [1, x, y, x * y, x * x, y * y];
+                for (var i = 0; i < 6; i++) {
+                    ATgx[i] += f[i] * gx;
+                    ATgy[i] += f[i] * gy;
+                    for (var j = 0; j < 6; j++) {
+                        ATA[i][j] += f[i] * f[j];
+                    }
+                }
+            }
+        }
+
+        function solve6(mat, rhs) {
+            var A = [];
+            for (var i = 0; i < 6; i++) {
+                A.push(mat[i].slice().concat([rhs[i]]));
+            }
+            for (var col = 0; col < 6; col++) {
+                var piv = col;
+                for (var r2 = col + 1; r2 < 6; r2++) {
+                    if (Math.abs(A[r2][col]) > Math.abs(A[piv][col])) piv = r2;
+                }
+                var tmp = A[col]; A[col] = A[piv]; A[piv] = tmp;
+                var div = A[col][col];
+                for (var j2 = col; j2 < 7; j2++) A[col][j2] /= div;
+                for (var r3 = 0; r3 < 6; r3++) {
+                    if (r3 === col) continue;
+                    var fac = A[r3][col];
+                    for (var j3 = col; j3 < 7; j3++) A[r3][j3] -= fac * A[col][j3];
+                }
+            }
+            return [A[0][6], A[1][6], A[2][6], A[3][6], A[4][6], A[5][6]];
+        }
+
+        return {
+            cx: solve6(ATA, ATgx),
+            cy: solve6(ATA, ATgy)
+        };
+    }
+
+    /**
+     * Binds the offline geodesic weight grid to the active viewport projection (instant, ~2ms).
+     */
+    function createGeodesicField(ws, store, settings, masks) {
+        var cols = ws.cols;
+        var rows = ws.rows;
+        var k = ws.k;
+        var waterCount = ws.waterCount;
+        var gridValid = ws.gridValid;
+        var waterCellGridIdx = ws.waterCellGridIdx;
+        var neighborIdx = ws.neighborIdx;
+        var neighborWeightU8 = ws.neighborWeightU8;
+
+        var fit = fitWorldToGrid(settings.projection, ws.bbox, cols, rows);
+        var cx0 = fit.cx[0], cx1 = fit.cx[1], cx2 = fit.cx[2], cx3 = fit.cx[3], cx4 = fit.cx[4], cx5 = fit.cx[5];
+        var cy0 = fit.cy[0], cy1 = fit.cy[1], cy2 = fit.cy[2], cy3 = fit.cy[3], cy4 = fit.cy[4], cy5 = fit.cy[5];
+
+        // Project water cell centers once for instant viewport-aware particle spawning
+        var lng0 = ws.bbox[0], lat0 = ws.bbox[1], lng1 = ws.bbox[2], lat1 = ws.bbox[3];
+        var dlng = (lng1 - lng0) / (cols - 1);
+        var dlat = (lat1 - lat0) / (rows - 1);
+        var spawnXList = [];
+        var spawnYList = [];
+        var proj = settings.projection;
+
+        for (var wi = 0; wi < waterCount; wi++) {
+            var gi = waterCellGridIdx[wi];
+            var gx = gi % cols;
+            var gy = (gi - gx) / cols;
+            var pt = proj([lng0 + gx * dlng, lat1 - gy * dlat]);
+            if (pt && masks.displayMask(pt[0], pt[1])) {
+                spawnXList.push(pt[0]);
+                spawnYList.push(pt[1]);
+            }
+        }
+
+        var spawnX = new Float32Array(spawnXList);
+        var spawnY = new Float32Array(spawnYList);
+        var worldCellSize = settings.displayBounds.height / rows;
+
+        // Grid velocity buffers (raw knots)
+        var gridU = new Float32Array(ws.totalCells);
+        var gridV = new Float32Array(ws.totalCells);
+        var stationCount = store.stations.length;
+        var stationU = new Float32Array(stationCount);
+        var stationV = new Float32Array(stationCount);
+        var inv255 = 1.0 / 255.0;
+
+        function updateAtMinute(tMin) {
+            store.evaluateVectors(tMin, stationU, stationV);
+
+            if (k === 5) {
                 for (var c = 0; c < waterCount; c++) {
-                    var gi = waterCellGridIdx[c];
-                    var b = c * IDW_NEIGHBORS;
+                    var gIdx = waterCellGridIdx[c];
+                    var b = c * 5;
                     var i0 = neighborIdx[b],     i1 = neighborIdx[b + 1], i2 = neighborIdx[b + 2],
                         i3 = neighborIdx[b + 3], i4 = neighborIdx[b + 4];
-                    var w0 = neighborWeight[b],     w1 = neighborWeight[b + 1], w2 = neighborWeight[b + 2],
-                        w3 = neighborWeight[b + 3], w4 = neighborWeight[b + 4];
+                    var w0 = neighborWeightU8[b],     w1 = neighborWeightU8[b + 1], w2 = neighborWeightU8[b + 2],
+                        w3 = neighborWeightU8[b + 3], w4 = neighborWeightU8[b + 4];
 
-                    gridU[gi] = w0 * stationU[i0] + w1 * stationU[i1] + w2 * stationU[i2] + w3 * stationU[i3] + w4 * stationU[i4];
-                    gridV[gi] = w0 * stationV[i0] + w1 * stationV[i1] + w2 * stationV[i2] + w3 * stationV[i3] + w4 * stationV[i4];
+                    gridU[gIdx] = (w0 * stationU[i0] + w1 * stationU[i1] + w2 * stationU[i2] + w3 * stationU[i3] + w4 * stationU[i4]) * inv255;
+                    gridV[gIdx] = (w0 * stationV[i0] + w1 * stationV[i1] + w2 * stationV[i2] + w3 * stationV[i3] + w4 * stationV[i4]) * inv255;
+                }
+            } else {
+                for (var c2 = 0; c2 < waterCount; c2++) {
+                    var gIdx2 = waterCellGridIdx[c2];
+                    var b2 = c2 * k;
+                    var uu = 0, vv = 0;
+                    for (var j = 0; j < k; j++) {
+                        var si = neighborIdx[b2 + j];
+                        var w = neighborWeightU8[b2 + j];
+                        uu += w * stationU[si];
+                        vv += w * stationV[si];
+                    }
+                    gridU[gIdx2] = uu * inv255;
+                    gridV[gIdx2] = vv * inv255;
                 }
             }
+        }
 
-            /**
-             * Bilinear vector field lookup in world coordinates (returns raw knots in out[0..2]).
-             */
-            function sample(wx, wy, out) {
-                var fx = (wx - bounds.x) / step;
-                var fy = (wy - bounds.y) / step;
-                if (fx < 0 || fy < 0 || fx >= cols - 1 || fy >= rows - 1) {
-                    return false;
-                }
-
-                var gx = fx | 0;
-                var gy = fy | 0;
-                var tx = fx - gx;
-                var ty = fy - gy;
-
-                var idx00 = gy * cols + gx;
-                var idx10 = idx00 + 1;
-                var idx01 = idx00 + cols;
-                var idx11 = idx01 + 1;
-
-                var u = 0, v = 0, wSum = 0;
-                var w;
-                if (gridValid[idx00]) {
-                    w = (1 - tx) * (1 - ty);
-                    u += gridU[idx00] * w;
-                    v += gridV[idx00] * w;
-                    wSum += w;
-                }
-                if (gridValid[idx10]) {
-                    w = tx * (1 - ty);
-                    u += gridU[idx10] * w;
-                    v += gridV[idx10] * w;
-                    wSum += w;
-                }
-                if (gridValid[idx01]) {
-                    w = (1 - tx) * ty;
-                    u += gridU[idx01] * w;
-                    v += gridV[idx01] * w;
-                    wSum += w;
-                }
-                if (gridValid[idx11]) {
-                    w = tx * ty;
-                    u += gridU[idx11] * w;
-                    v += gridV[idx11] * w;
-                    wSum += w;
-                }
-
-                if (wSum === 0) return false;
-                if (wSum < 0.9999) {
-                    var inv = 1.0 / wSum;
-                    u *= inv;
-                    v *= inv;
-                }
-
-                out[0] = u;
-                out[1] = v;
-                out[2] = Math.sqrt(u * u + v * v);
-                return true;
+        /**
+         * Bilinear vector field lookup in world coordinates (returns raw knots in out[0..2]).
+         */
+        function sample(wx, wy, out) {
+            var fx = cx0 + cx1 * wx + cx2 * wy + cx3 * wx * wy + cx4 * wx * wx + cx5 * wy * wy;
+            var fy = cy0 + cy1 * wx + cy2 * wy + cy3 * wx * wy + cy4 * wx * wx + cy5 * wy * wy;
+            if (fx < 0 || fy < 0 || fx >= cols - 1 || fy >= rows - 1) {
+                return false;
             }
 
-            (function batchBuild() {
-                try {
-                    if (myGen !== gridBuildGeneration) {
-                        resolve(null);
-                        return;
-                    }
-                    var start = performance.now();
-                    while (wi < waterCount) {
-                        computeCellWeights(wi);
-                        wi++;
-                        if ((wi & 255) === 0 && (performance.now() - start) > MAX_TASK_TIME) {
-                            displayStatus("Preparing flow grid: " + Math.round((wi / waterCount) * 100) + "%");
-                            setTimeout(batchBuild, MIN_SLEEP_TIME);
-                            return;
-                        }
-                    }
-                    if (myGen !== gridBuildGeneration) {
-                        resolve(null);
-                        return;
-                    }
+            var gx = fx | 0;
+            var gy = fy | 0;
+            var tx = fx - gx;
+            var ty = fy - gy;
 
-                    updateAtMinute(currentMinute);
-                    updateDisplayMinute(currentMinute);
-                    log.timeEnd("precomputing weight grid");
+            var idx00 = gy * cols + gx;
+            var idx10 = idx00 + 1;
+            var idx01 = idx00 + cols;
+            var idx11 = idx01 + 1;
 
-                    resolve({
-                        cols: cols,
-                        rows: rows,
-                        step: step,
-                        bounds: bounds,
-                        displayWaterCells: displayWaterCells,
-                        sample: sample,
-                        updateAtMinute: updateAtMinute
-                    });
-                } catch (e) {
-                    reject(e);
-                }
-            })();
-        });
+            var u = 0, v = 0, wSum = 0;
+            var w;
+            if (gridValid[idx00]) {
+                w = (1 - tx) * (1 - ty);
+                u += gridU[idx00] * w;
+                v += gridV[idx00] * w;
+                wSum += w;
+            }
+            if (gridValid[idx10]) {
+                w = tx * (1 - ty);
+                u += gridU[idx10] * w;
+                v += gridV[idx10] * w;
+                wSum += w;
+            }
+            if (gridValid[idx01]) {
+                w = (1 - tx) * ty;
+                u += gridU[idx01] * w;
+                v += gridV[idx01] * w;
+                wSum += w;
+            }
+            if (gridValid[idx11]) {
+                w = tx * ty;
+                u += gridU[idx11] * w;
+                v += gridV[idx11] * w;
+                wSum += w;
+            }
+
+            if (wSum === 0) return false;
+            if (wSum < 0.9999) {
+                var inv = 1.0 / wSum;
+                u *= inv;
+                v *= inv;
+            }
+
+            out[0] = u;
+            out[1] = v;
+            out[2] = Math.sqrt(u * u + v * v);
+            return true;
+        }
+
+        updateAtMinute(currentMinute);
+        updateDisplayMinute(currentMinute);
+
+        return {
+            spawnX: spawnX,
+            spawnY: spawnY,
+            spawnCount: spawnX.length,
+            worldCellSize: worldCellSize,
+            sample: sample,
+            updateAtMinute: updateAtMinute
+        };
     }
 
     /**
@@ -1111,7 +1103,9 @@
         }
 
         // Visible water cells cache (updated on zoom/pan)
-        var visibleCells = field.displayWaterCells;
+        var allSpawnIdx = new Int32Array(field.spawnCount);
+        for (var si0 = 0; si0 < field.spawnCount; si0++) allSpawnIdx[si0] = si0;
+        var visibleCells = allSpawnIdx;
         var visX0 = 0, visY0 = 0, visX1 = view.width, visY1 = view.height;
 
         function updateVisibleRegion(reseedOffscreen) {
@@ -1123,25 +1117,20 @@
             visX1 = inv1[0];
             visY1 = inv1[1];
 
-            var pad = field.step * 2;
-            var allDisp = field.displayWaterCells;
-            var cols = field.cols;
-            var step = field.step;
-            var bx = field.bounds.x;
-            var by = field.bounds.y;
+            var cellSz = field.worldCellSize;
+            var pad = cellSz * 2;
+            var sxArr = field.spawnX;
+            var syArr = field.spawnY;
 
             if (t.k <= 1.01) {
-                visibleCells = allDisp;
+                visibleCells = allSpawnIdx;
             } else {
                 var filtered = [];
-                for (var i = 0; i < allDisp.length; i++) {
-                    var gi = allDisp[i];
-                    var gx = gi % cols;
-                    var gy = (gi - gx) / cols;
-                    var wx = bx + gx * step;
-                    var wy = by + gy * step;
+                for (var i = 0; i < field.spawnCount; i++) {
+                    var wx = sxArr[i];
+                    var wy = syArr[i];
                     if (wx >= visX0 - pad && wx <= visX1 + pad && wy >= visY0 - pad && wy <= visY1 + pad) {
-                        filtered.push(gi);
+                        filtered.push(i);
                     }
                 }
                 visibleCells = new Int32Array(filtered);
@@ -1153,7 +1142,7 @@
             }
 
             // Scale particle count smoothly with visible water screen area
-            var visibleScreenWaterArea = visibleCells.length * step * step * t.k * t.k;
+            var visibleScreenWaterArea = visibleCells.length * cellSz * cellSz * t.k * t.k;
             var target = Math.round(visibleScreenWaterArea / settings.pxPerParticle);
             activeParticleCount = Math.max(250, Math.min(maxParticles, target));
 
@@ -1170,18 +1159,15 @@
         function spawnParticle(idx, randomInitialAge) {
             var cells = visibleCells;
             if (cells.length === 0) return;
-            var cols = field.cols;
-            var step = field.step;
-            var bx = field.bounds.x;
-            var by = field.bounds.y;
-            var wx = bx, wy = by;
+            var sxArr = field.spawnX;
+            var syArr = field.spawnY;
+            var jitter = field.worldCellSize;
+            var wx = 0, wy = 0;
 
             for (var tries = 0; tries < 5; tries++) {
-                var gi = cells[(Math.random() * cells.length) | 0];
-                var gx = gi % cols;
-                var gy = (gi - gx) / cols;
-                wx = bx + gx * step + (Math.random() - 0.5) * step;
-                wy = by + gy * step + (Math.random() - 0.5) * step;
+                var ci = cells[(Math.random() * cells.length) | 0];
+                wx = sxArr[ci] + (Math.random() - 0.5) * jitter;
+                wy = syArr[ci] + (Math.random() - 0.5) * jitter;
                 if (masks.displayMask(wx, wy)) break;
             }
 
@@ -1425,7 +1411,7 @@
         if (nextView.width === view.width && nextView.height === view.height && nextView.dpr === view.dpr) {
             return;
         }
-        if (!globalTopo || !eventStore) {
+        if (!globalTopo || !eventStore || !weightsStore) {
             return;
         }
 
@@ -1448,7 +1434,7 @@
             plotStations(eventStore, newMesh);
             return Promise.all([
                 drawOverlay(eventStore, newSettings, newMasks),
-                buildFieldGrid(eventStore, newSettings, newMasks)
+                createGeodesicField(weightsStore, eventStore, newSettings, newMasks)
             ]);
         }).then(function(results) {
             globalOverlay = results[0];
@@ -1528,22 +1514,24 @@
         });
     }
 
-    // Consolidated startup task DAG (single fetch for topography + compact full-year tidal events)
+    // Consolidated startup task DAG (parallel fetches for topo, events, and geodesic weights)
     var topoTask         = loadJson(displayData.topography);
     var eventStoreTask   = loadEventStore(displayData.samples);
+    var weightsTask      = loadWeightsGrid(displayData.weights);
     var initTask         = Promise.all([true]).then(apply(init));
     var settingsTask     = Promise.all([topoTask, initTask]).then(apply(createSettings));
     var meshTask         = Promise.all([topoTask, settingsTask]).then(apply(buildMeshes));
     var renderTask       = Promise.all([settingsTask, meshTask]).then(apply(render));
     var plotStationsTask = Promise.all([eventStoreTask, meshTask, renderTask]).then(apply(plotStations));
     var overlayTask      = Promise.all([eventStoreTask, settingsTask, renderTask]).then(apply(drawOverlay));
-    var fieldTask        = Promise.all([eventStoreTask, settingsTask, renderTask]).then(apply(buildFieldGrid));
+    var fieldTask        = Promise.all([weightsTask, eventStoreTask, settingsTask, renderTask]).then(apply(createGeodesicField));
     var animateTask      = Promise.all([settingsTask, fieldTask]).then(apply(animate));
     var postInitTask     = Promise.all([settingsTask, fieldTask, overlayTask, topoTask]).then(apply(postInit));
 
     Promise.all([
         topoTask,
         eventStoreTask,
+        weightsTask,
         initTask,
         settingsTask,
         meshTask,

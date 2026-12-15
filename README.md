@@ -36,8 +36,8 @@ Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Floo
 
 ### 3. Spatial Vector Field & Particle Animation
 
-*   **Precomputed Land-Aware IDW Weight Grid:** Because station locations and shorelines are static, the browser computes the top-5 land-penalized Inverse Distance Weighting (IDW) station indices and normalized weights **once** on startup (or resize) across a regular water grid (`gridStep` 3–5 px) using exact lower-bound distance pruning and a line-of-sight land penalty across a compact 1-byte/px water mask (rendered at up to 2× resolution for crisp zoomed shorelines).
-*   **`< 1 ms` Field Updates & Bilinear Sampling:** Changing the timestamp runs a single flat 5-neighbor multiply-add per water cell, and particles sample the field with **bilinear interpolation** over valid water corners for smooth trajectories at any zoom level.
+*   **Offline Geodesic Water-Distance Weight Grid (`generate_geodesic_weights.py`):** Instead of straight-line rays at runtime, an offline pure-Python/Pillow script rasterizes `nyc_water_topo.json` (with exact island hole punch-outs) onto a metric-square `300 × 487` grid (~78 m/px) and runs **16-neighbor multi-source top-5 Dijkstra strictly through water**. The normalized IDW weights are quantized and packed into `public/data/currents/weights_grid.bin` (~440 KB raw / ~141 KB gzipped), eliminating corner-clipping seams around Hell Gate, Roosevelt Island, and the Battery and cutting client-side startup/resize weight computation to ~2 ms. The script also exports PNG debug visualizations (water mask, geodesic distance heatmaps, water-only Voronoi zones, and sample flow arrows) to `tools/data_generation/debug_viz/`.
+*   **`< 1 ms` Field Updates & Bilinear Sampling:** Changing the timestamp runs a single flat 5-neighbor multiply-add per water cell, and particles map world coordinates to the geodesic grid via a 6-term quadratic transform (accurate to `< 0.001` cells with zero trig) and **bilinear interpolation** over valid water corners, clipped by a compact up-to-2× runtime shoreline mask.
 *   **RK2 Streamline Integration:** Particles evolve in world space inside flat `Float32Array` buffers using midpoint (RK2) integration and project to screen space through the active `d3.zoomTransform`, spawning strictly within visible water cells when zoomed in.
 
 ## Installation & Usage
@@ -66,6 +66,10 @@ Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Floo
 *   To rebuild `public/data/currents/stations.json` and `public/data/currents/events_2026.bin` from `tools/data_generation/stations_dim.csv` and `currents_fact.csv` (uses only the Python standard library):
     ```bash
     python3 tools/data_generation/generate_compact_events.py
+    ```
+*   To rebuild the offline geodesic weight grid `public/data/currents/weights_grid.bin` and debug PNG visualizations in `tools/data_generation/debug_viz/` (uses Python stdlib + Pillow):
+    ```bash
+    python3 tools/data_generation/generate_geodesic_weights.py
     ```
 *   To scrape fresh NOAA predictions for future years, see the scraping scripts and notebook in `tools/data_generation/` (`beautifulsoup4`, `requests`, `pandas`, `numpy`).
 
