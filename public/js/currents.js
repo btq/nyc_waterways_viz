@@ -17,12 +17,6 @@
     var IDW_NEIGHBORS = 5;
     var LAND_PENALTY = 100.0; // squared-distance penalty (~10x effective distance across land)
 
-    // Stations marked "Weak and variable" by NOAA (always [0, 0.0]); exclude from IDW weights
-    var WEAK_STATIONS = {
-        "ACT3361": true,
-        "ACT3371": true
-    };
-
     // Special document elements
     var MAP_SVG_ID = "#map-svg";
     var FIELD_CANVAS_ID = "#field-canvas";
@@ -43,9 +37,8 @@
     };
 
     // Global state
-    var allData = [];
-    var stationsData = null;
-    var currentIndex = 0;
+    var eventStore = null;       // Compact binary tidal event store for the full year
+    var currentMinute = 0;       // Active wall-clock minute since eventStore.epochUtcMs
     var currentField = null;     // Active precomputed-weight vector field
     var globalSettings = null;
     var globalMasks = null;
@@ -58,11 +51,6 @@
     var currentTransform = d3.zoomIdentity;
     var zoomBehavior = null;
     var onTransformChange = null; // Animation hook called on zoom/pan
-
-    // Data loading state
-    var dataIndex = null;
-    var loadedFiles = {};
-    var baseDataPath = "data/currents/partitioned/";
 
     var displayData = {
         topography: d3.select(DISPLAY_ID).attr("data-topography"),
@@ -80,10 +68,52 @@
         timeEnd: function(s) { if (console && console.timeEnd) console.timeEnd(s); }
     };
 
-    function parseTimestamp(dateStr) {
-        if (!dateStr) return new Date(NaN);
-        // Normalize "YYYY-MM-DD HH:MM:SS" -> "YYYY-MM-DDTHH:MM:SS" for Safari/WebKit compatibility
-        return new Date(String(dateStr).trim().replace(" ", "T"));
+    /**
+     * Parses "YYYY-MM-DD[T| ]HH:MM[:SS]" into UTC milliseconds representing wall-clock time
+     * (immune to browser timezone and DST shifts).
+     */
+    function parseWallTimeToUtcMs(dateStr) {
+        if (!dateStr) return NaN;
+        var m = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+        if (!m) return NaN;
+        return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+    }
+
+    /**
+     * Returns current NYC local wall-clock time as UTC milliseconds for exact lookup
+     * regardless of the user's browser timezone.
+     */
+    function getNowNycWallUtcMs() {
+        var now = new Date();
+        try {
+            var parts = new Intl.DateTimeFormat("en-US", {
+                timeZone: "America/New_York",
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+                hourCycle: "h23"
+            }).formatToParts(now);
+            var map = {};
+            for (var i = 0; i < parts.length; i++) {
+                map[parts[i].type] = +parts[i].value;
+            }
+            var h = map.hour === 24 ? 0 : map.hour;
+            return Date.UTC(map.year, map.month - 1, map.day, h, map.minute, 0);
+        } catch (e) {
+            return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(), 0);
+        }
+    }
+
+    function formatWallMinute(epochUtcMs, minute) {
+        var d = new Date(epochUtcMs + Math.round(minute) * 60000);
+        var y = d.getUTCFullYear();
+        var mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+        var da = String(d.getUTCDate()).padStart(2, "0");
+        var hh = String(d.getUTCHours()).padStart(2, "0");
+        var mm = String(d.getUTCMinutes()).padStart(2, "0");
+        return y + "-" + mo + "-" + da + " " + hh + ":" + mm;
     }
 
     function getViewSize() {
@@ -111,16 +141,6 @@
 
     function asColorStyle(r, g, b, a) {
         return "rgba(" + r + ", " + g + ", " + b + ", " + a + ")";
-    }
-
-    function asRainbowColorStyle(hue, a) {
-        var rad = hue * τ * 5 / 6 * 0.75;
-        var s = Math.sin(rad);
-        var c = Math.cos(rad);
-        var r = Math.floor(Math.max(0, -c) * 255);
-        var g = Math.floor(Math.max(s, 0) * 255);
-        var b = Math.floor(Math.max(c, 0, -s) * 255);
-        return asColorStyle(r, g, b, a);
     }
 
     /**
@@ -163,6 +183,15 @@
         });
     }
 
+    function loadArrayBuffer(resource) {
+        return fetch(resource).then(function(resp) {
+            if (!resp.ok) {
+                throw { error: resp.status, message: resp.statusText || "Cannot load resource: " + resource, resource: resource };
+            }
+            return resp.arrayBuffer();
+        });
+    }
+
     function apply(f) {
         return function(args) {
             return f.apply(null, args);
@@ -185,11 +214,11 @@
         }
     }
 
-    function updateDisplayTime(dateStr) {
-        var displayDate = String(dateStr).replace("T", " ").replace(/:00(-0[45]:00)?$/, "");
-        d3.select(DISPLAY_ID).attr("data-date", dateStr);
-        d3.select("#current-display-time").text(displayDate);
-        displayStatus(displayDate);
+    function updateDisplayMinute(minute) {
+        if (!eventStore) return;
+        var displayDate = formatWallMinute(eventStore.epochUtcMs, minute);
+        d3.select(DISPLAY_ID).attr("data-date", displayDate.replace(" ", "T"));
+        displayStatus(displayDate + " NYC");
     }
 
     function clearPoints() {
@@ -199,99 +228,145 @@
         d3.select(CLEAR_POINTS_ID).style("display", "none");
     }
 
-    function loadDataForDate(dateStr) {
-        if (!dataIndex) return Promise.reject("Index not loaded");
-        if (!stationsData) return Promise.reject("Stations data not loaded");
+    /**
+     * Loads stations.json + events_YYYY.bin and builds a fast, zero-allocation client-side
+     * cosine interpolator covering the entire year at 1-minute continuous resolution.
+     */
+    function loadEventStore(stationsUrl) {
+        log.time("loading compact tidal events");
+        var baseDir = stationsUrl.slice(0, stationsUrl.lastIndexOf("/") + 1);
 
-        var dateKey = dateStr.split(" ")[0].split("T")[0];
-        if (!dataIndex[dateKey]) {
-            console.warn("No data found for date:", dateKey);
-            return Promise.resolve([]);
-        }
-        if (loadedFiles[dateKey]) {
-            return Promise.resolve(null);
-        }
+        return loadJson(stationsUrl).then(function(meta) {
+            return loadArrayBuffer(baseDir + meta.eventsFile).then(function(buf) {
+                var total = meta.totalEvents;
+                var deltas = new Uint16Array(buf, 0, total);
+                var rawSpeeds = new Int16Array(buf, total * 2, total);
+                var invScale = 1 / meta.speedScale;
 
-        var fileName = dataIndex[dateKey];
-        return loadJson(baseDataPath + fileName).then(function(newData) {
-            loadedFiles[dateKey] = true;
-            return newData.map(function(timeSlice) {
-                var samples = timeSlice.samples.map(function(values, i) {
-                    var station = stationsData[i];
-                    if (!station) return null;
-                    return {
-                        stationId: station.stationId,
-                        coordinates: station.coordinates,
-                        current: values
-                    };
-                }).filter(function(s) { return s !== null; });
+                var eventMinutes = new Int32Array(total);
+                var eventSpeeds = new Float32Array(total);
+                var stations = meta.stations;
+                var nStations = stations.length;
 
-                return {
-                    date: timeSlice.date,
-                    timestamp: parseTimestamp(timeSlice.date).getTime(),
-                    samples: samples
+                var floodSin = new Float32Array(nStations);
+                var floodCos = new Float32Array(nStations);
+                var ebbSin = new Float32Array(nStations);
+                var ebbCos = new Float32Array(nStations);
+
+                for (var s = 0; s < nStations; s++) {
+                    var st = stations[s];
+                    var fRad = st.floodDir / 360 * τ;
+                    var eRad = st.ebbDir / 360 * τ;
+                    floodSin[s] = Math.sin(fRad);
+                    floodCos[s] = Math.cos(fRad);
+                    ebbSin[s] = Math.sin(eRad);
+                    ebbCos[s] = Math.cos(eRad);
+
+                    var off = st.offset;
+                    var cnt = st.count;
+                    var acc = st.firstMin;
+                    for (var i = 0; i < cnt; i++) {
+                        acc += deltas[off + i];
+                        eventMinutes[off + i] = acc;
+                        eventSpeeds[off + i] = rawSpeeds[off + i] * invScale;
+                    }
+                }
+
+                var epochUtcMs = parseWallTimeToUtcMs(meta.epoch);
+
+                /**
+                 * Evaluates cosine-interpolated (u, v) in knots for all stations at wall-clock minute tMin.
+                 */
+                function evaluateVectors(tMin, outU, outV) {
+                    for (var s = 0; s < nStations; s++) {
+                        var st = stations[s];
+                        var off = st.offset;
+                        var cnt = st.count;
+                        var end = off + cnt - 1;
+
+                        var signedSpeed;
+                        if (tMin <= eventMinutes[off]) {
+                            signedSpeed = eventSpeeds[off];
+                        } else if (tMin >= eventMinutes[end]) {
+                            signedSpeed = eventSpeeds[end];
+                        } else {
+                            // Binary search for largest index lo with eventMinutes[lo] <= tMin
+                            var lo = off;
+                            var hi = end;
+                            while (lo + 1 < hi) {
+                                var mid = (lo + hi) >> 1;
+                                if (eventMinutes[mid] <= tMin) {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            var t1 = eventMinutes[lo];
+                            var t2 = eventMinutes[hi];
+                            var s1 = eventSpeeds[lo];
+                            var s2 = eventSpeeds[hi];
+                            if (t2 === t1) {
+                                signedSpeed = s1;
+                            } else {
+                                var ratio = (tMin - t1) / (t2 - t1);
+                                signedSpeed = (s1 - s2) * 0.5 * Math.cos(ratio * Math.PI) + (s1 + s2) * 0.5;
+                            }
+                        }
+
+                        if (signedSpeed > 0) {
+                            outU[s] = signedSpeed * floodSin[s];
+                            outV[s] = -signedSpeed * floodCos[s];
+                        } else if (signedSpeed < 0) {
+                            var mag = -signedSpeed;
+                            outU[s] = mag * ebbSin[s];
+                            outV[s] = -mag * ebbCos[s];
+                        } else {
+                            outU[s] = 0;
+                            outV[s] = 0;
+                        }
+                    }
+                }
+
+                var store = {
+                    epochUtcMs: epochUtcMs,
+                    startMin: meta.startMin,
+                    endMin: meta.endMin,
+                    stations: stations,
+                    evaluateVectors: evaluateVectors
                 };
+
+                eventStore = store;
+
+                // Determine initial minute (explicit data-date or current NYC time, clamped to dataset range)
+                var initialUtcMs = displayData.date ? parseWallTimeToUtcMs(displayData.date) : getNowNycWallUtcMs();
+                if (isNaN(initialUtcMs)) {
+                    initialUtcMs = getNowNycWallUtcMs();
+                }
+                var m = Math.round((initialUtcMs - epochUtcMs) / 60000);
+                currentMinute = Math.max(store.startMin, Math.min(store.endMin, m));
+                updateDisplayMinute(currentMinute);
+
+                log.timeEnd("loading compact tidal events");
+                return store;
             });
         });
     }
 
-    function updateTime(offsetMinutes) {
-        if (!allData || allData.length === 0) return;
-
-        clearPoints();
-
-        var currentData = allData[currentIndex];
-        var currentDate = parseTimestamp(currentData.date);
-        var targetTime = currentDate.getTime() + offsetMinutes * 60000;
-        var targetDate = new Date(targetTime);
-
-        var year = targetDate.getFullYear();
-        var month = (targetDate.getMonth() + 1).toString().padStart(2, "0");
-        var day = targetDate.getDate().toString().padStart(2, "0");
-        var targetDateStr = year + "-" + month + "-" + day;
-
-        var needsLoad = !loadedFiles[targetDateStr] && dataIndex && dataIndex[targetDateStr];
-
-        var processUpdate = function() {
-            var closestIndex = 0;
-            var minDiff = Infinity;
-            for (var i = 0; i < allData.length; i++) {
-                var diff = Math.abs(allData[i].timestamp - targetTime);
-                if (diff < minDiff) {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-
-            if (closestIndex !== currentIndex || needsLoad) {
-                currentIndex = closestIndex;
-                var newData = allData[currentIndex];
-                updateDisplayTime(newData.date);
-
-                // Instant (<1ms) field update via precomputed spatial weights
-                if (currentField) {
-                    currentField.updateSamples(newData.samples);
-                }
-            }
-        };
-
-        if (needsLoad) {
-            displayStatus("Loading data...");
-            loadDataForDate(targetDateStr).then(function(newData) {
-                if (newData && newData.length > 0) {
-                    allData = allData.concat(newData);
-                    allData.sort(function(a, b) {
-                        return a.timestamp - b.timestamp;
-                    });
-                }
-                processUpdate();
-            }).catch(function(err) {
-                console.error("Failed to load data", err);
-                processUpdate();
-            });
-        } else {
-            processUpdate();
+    function setMinute(targetMinute) {
+        if (!eventStore) return;
+        var clamped = Math.max(eventStore.startMin, Math.min(eventStore.endMin, targetMinute));
+        if (clamped === currentMinute && currentField) return;
+        currentMinute = clamped;
+        updateDisplayMinute(currentMinute);
+        if (currentField) {
+            currentField.updateAtMinute(currentMinute);
         }
+    }
+
+    function updateTime(offsetMinutes) {
+        if (!eventStore) return;
+        clearPoints();
+        setMinute(currentMinute + offsetMinutes);
     }
 
     function createSettings(topo) {
@@ -492,11 +567,7 @@
             .then(renderMasks.bind(null, mesh, settings));
     }
 
-    function isValidSample(current) {
-        return current && current[0] == +current[0] && current[1] == +current[1];
-    }
-
-    function plotStations(data, mesh) {
+    function plotStations(store, mesh) {
         var zoomLayer = ensureZoomGroup(MAP_SVG_ID);
         zoomLayer.selectAll(".stations-layer").remove();
         var stationGroup = zoomLayer.append("g").attr("class", "stations-layer");
@@ -504,12 +575,10 @@
         var proj = globalSettings.projection;
         var r = 2.2 / Math.sqrt(currentTransform.k);
         var pts = [];
-        data[0].samples.forEach(function(e) {
-            if (isValidSample(e.current) && !WEAK_STATIONS[e.stationId]) {
-                var p = proj(e.coordinates);
-                if (p) {
-                    pts.push({ id: e.stationId, x: p[0], y: p[1] });
-                }
+        store.stations.forEach(function(st) {
+            var p = proj(st.coordinates);
+            if (p) {
+                pts.push({ id: st.stationId, name: st.name, depth: st.depth, x: p[0], y: p[1] });
             }
         });
 
@@ -520,7 +589,11 @@
             .attr("class", "station")
             .attr("cx", function(d) { return d.x; })
             .attr("cy", function(d) { return d.y; })
-            .attr("r", r);
+            .attr("r", r)
+            .append("title")
+            .text(function(d) {
+                return d.name + (d.depth && d.depth !== "Unknown" ? " (" + d.depth + ")" : "");
+            });
     }
 
     function plotCurrentPosition(projection) {
@@ -543,12 +616,6 @@
         }
     }
 
-    function componentize(current) {
-        var φ = current[0] / 360 * τ;
-        var m = current[1];
-        return [m * Math.sin(φ), -m * Math.cos(φ)];
-    }
-
     function formatCoordinates(lng, lat) {
         return Math.abs(lat).toFixed(5) + "º " + (lat >= 0 ? "N" : "S") + ", " +
             Math.abs(lng).toFixed(5) + "º " + (lng >= 0 ? "E" : "W");
@@ -569,15 +636,15 @@
 
     /**
      * Precomputes static land-aware IDW weights on a regular grid once per viewport size.
-     * Subsequent time-step changes run in <1ms via updateSamples().
+     * Any timestamp across the entire year updates the field in <1ms via updateAtMinute().
      */
-    function buildFieldGrid(data, settings, masks) {
+    function buildFieldGrid(store, settings, masks) {
         var myGen = ++gridBuildGeneration;
         log.time("precomputing weight grid");
 
         return new Promise(function(resolve, reject) {
-            if (!data || data.length === 0) {
-                return reject("No Data in Response");
+            if (!store || !store.stations || store.stations.length < IDW_NEIGHBORS) {
+                return reject("Not enough active stations");
             }
 
             var bounds = settings.displayBounds;
@@ -586,29 +653,15 @@
             var rows = Math.ceil(bounds.height / step) + 1;
             var totalCells = cols * rows;
 
-            // Project active (non-weak) stations once
-            var rawSamples = data[0].samples;
-            var activeStationOrigIdx = [];
-            var activeStationX = [];
-            var activeStationY = [];
-            for (var s = 0; s < rawSamples.length; s++) {
-                var samp = rawSamples[s];
-                if (!samp || WEAK_STATIONS[samp.stationId] || !isValidSample(samp.current)) continue;
-                var pt = settings.projection(samp.coordinates);
-                if (!pt) continue;
-                activeStationOrigIdx.push(s);
-                activeStationX.push(pt[0]);
-                activeStationY.push(pt[1]);
+            var stations = store.stations;
+            var stationCount = stations.length;
+            var sxArr = new Float32Array(stationCount);
+            var syArr = new Float32Array(stationCount);
+            for (var s = 0; s < stationCount; s++) {
+                var pt = settings.projection(stations[s].coordinates);
+                sxArr[s] = pt ? pt[0] : -1e6;
+                syArr[s] = pt ? pt[1] : -1e6;
             }
-
-            var stationCount = activeStationOrigIdx.length;
-            if (stationCount < IDW_NEIGHBORS) {
-                return reject("Not enough active stations");
-            }
-
-            var sxArr = new Float32Array(activeStationX);
-            var syArr = new Float32Array(activeStationY);
-            var origIdxArr = new Uint16Array(activeStationOrigIdx);
 
             // Identify water cells in fieldMask and displayMask
             var gridValid = new Uint8Array(totalCells);
@@ -634,7 +687,7 @@
             var waterCount = waterCellsList.length;
             var waterCellGridIdx = new Int32Array(waterCellsList);
             var displayWaterCells = new Int32Array(displayCellsList);
-            var neighborIdx = new Uint16Array(waterCount * IDW_NEIGHBORS);
+            var neighborIdx = new Uint8Array(waterCount * IDW_NEIGHBORS);
             var neighborWeight = new Float32Array(waterCount * IDW_NEIGHBORS);
 
             var rayStep = Math.max(3, Math.min(6, Math.round(bounds.height / 220)));
@@ -691,9 +744,8 @@
                     var pd2 = d2 < 1e-6 ? 0 : d2 * landPenalty(wx, wy, sxArr[j], syArr[j]);
                     if (pd2 < worstD2) {
                         topD2[worstSlot] = pd2;
-                        topIdx[worstSlot] = origIdxArr[j];
+                        topIdx[worstSlot] = j;
 
-                        // Recompute worst slot among K=5
                         worstSlot = 0;
                         worstD2 = topD2[0];
                         for (var m = 1; m < IDW_NEIGHBORS; m++) {
@@ -739,22 +791,11 @@
             // Grid velocity buffers (raw knots)
             var gridU = new Float32Array(totalCells);
             var gridV = new Float32Array(totalCells);
-            var stationU = new Float32Array(rawSamples.length);
-            var stationV = new Float32Array(rawSamples.length);
+            var stationU = new Float32Array(stationCount);
+            var stationV = new Float32Array(stationCount);
 
-            function updateSamples(samples) {
-                for (var i = 0; i < samples.length; i++) {
-                    var cur = samples[i].current;
-                    if (isValidSample(cur)) {
-                        var φ = cur[0] / 360 * τ;
-                        var m = cur[1];
-                        stationU[i] = m * Math.sin(φ);
-                        stationV[i] = -m * Math.cos(φ);
-                    } else {
-                        stationU[i] = 0;
-                        stationV[i] = 0;
-                    }
-                }
+            function updateAtMinute(tMin) {
+                store.evaluateVectors(tMin, stationU, stationV);
 
                 for (var c = 0; c < waterCount; c++) {
                     var gi = waterCellGridIdx[c];
@@ -850,8 +891,8 @@
                         return;
                     }
 
-                    updateSamples(rawSamples);
-                    updateDisplayTime(data[0].date);
+                    updateAtMinute(currentMinute);
+                    updateDisplayMinute(currentMinute);
                     log.timeEnd("precomputing weight grid");
 
                     resolve({
@@ -861,7 +902,7 @@
                         bounds: bounds,
                         displayWaterCells: displayWaterCells,
                         sample: sample,
-                        updateSamples: updateSamples
+                        updateAtMinute: updateAtMinute
                     });
                 } catch (e) {
                     reject(e);
@@ -962,6 +1003,7 @@
 
         function spawnParticle(idx, randomInitialAge) {
             var cells = visibleCells;
+            if (cells.length === 0) return;
             var cols = field.cols;
             var step = field.step;
             var bx = field.bounds.x;
@@ -1130,7 +1172,7 @@
         rafId = requestAnimationFrame(stepAndDraw);
     }
 
-    function drawOverlay(data, settings, masks) {
+    function drawOverlay(store, settings, masks) {
         if (!overlayType) {
             return Promise.resolve(null);
         }
@@ -1167,7 +1209,6 @@
             .translateExtent([[0, 0], [view.width, view.height]])
             .extent([[0, 0], [view.width, view.height]])
             .filter(function(event) {
-                // Allow mouse wheel, drag, and touch gestures anywhere except HUD overlays
                 if (event.target && event.target.closest && event.target.closest("#details, #time-controls, #zoom-controls")) {
                     return false;
                 }
@@ -1202,7 +1243,7 @@
         if (nextView.width === view.width && nextView.height === view.height && nextView.dpr === view.dpr) {
             return;
         }
-        if (!globalTopo || !allData || allData.length === 0) {
+        if (!globalTopo || !eventStore) {
             return;
         }
 
@@ -1219,14 +1260,13 @@
             d3.select(DISPLAY_ID).call(zoomBehavior.transform, d3.zoomIdentity);
         }
 
-        var activeSlice = [allData[currentIndex]];
         var newSettings = createSettings(globalTopo);
         var newMesh = buildMeshes(globalTopo, newSettings);
         render(newSettings, newMesh).then(function(newMasks) {
-            plotStations(activeSlice, newMesh);
+            plotStations(eventStore, newMesh);
             return Promise.all([
-                drawOverlay(activeSlice, newSettings, newMasks),
-                buildFieldGrid(activeSlice, newSettings, newMasks)
+                drawOverlay(eventStore, newSettings, newMasks),
+                buildFieldGrid(eventStore, newSettings, newMasks)
             ]);
         }).then(function(results) {
             globalOverlay = results[0];
@@ -1300,66 +1340,22 @@
         });
     }
 
-    // Consolidated startup task DAG (single fetch for topography, parallel with stations/index)
-    var topoTask = loadJson(displayData.topography);
-    var stationsTask = loadJson(baseDataPath + "stations.json").then(function(data) {
-        stationsData = data;
-        return data;
-    });
-    var dataTask = Promise.all([loadJson(displayData.samples), stationsTask]).then(function(results) {
-        var index = results[0];
-        dataIndex = index;
-        var startDateStr = displayData.date;
-
-        if (!startDateStr || startDateStr === "") {
-            var now = new Date();
-            var year = now.getFullYear();
-            var month = (now.getMonth() + 1).toString().padStart(2, "0");
-            var day = now.getDate().toString().padStart(2, "0");
-            var todayStr = year + "-" + month + "-" + day;
-
-            if (index[todayStr]) {
-                startDateStr = todayStr;
-            } else if (Object.keys(index).length > 0) {
-                startDateStr = Object.keys(index).sort()[0];
-            } else {
-                startDateStr = todayStr;
-            }
-        }
-
-        return loadDataForDate(startDateStr).then(function(data) {
-            if (!data) throw "Initial data load failed or empty";
-            allData = data;
-
-            var now = Date.now();
-            var closestIndex = 0;
-            var minDiff = Infinity;
-            for (var i = 0; i < allData.length; i++) {
-                var diff = Math.abs(allData[i].timestamp - now);
-                if (diff < minDiff) {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            currentIndex = closestIndex;
-            updateDisplayTime(allData[currentIndex].date);
-            return [allData[currentIndex]];
-        });
-    });
-
+    // Consolidated startup task DAG (single fetch for topography + compact full-year tidal events)
+    var topoTask         = loadJson(displayData.topography);
+    var eventStoreTask   = loadEventStore(displayData.samples);
     var initTask         = Promise.all([true]).then(apply(init));
     var settingsTask     = Promise.all([topoTask, initTask]).then(apply(createSettings));
     var meshTask         = Promise.all([topoTask, settingsTask]).then(apply(buildMeshes));
     var renderTask       = Promise.all([settingsTask, meshTask]).then(apply(render));
-    var plotStationsTask = Promise.all([dataTask, meshTask, renderTask]).then(apply(plotStations));
-    var overlayTask      = Promise.all([dataTask, settingsTask, renderTask]).then(apply(drawOverlay));
-    var fieldTask        = Promise.all([dataTask, settingsTask, renderTask]).then(apply(buildFieldGrid));
+    var plotStationsTask = Promise.all([eventStoreTask, meshTask, renderTask]).then(apply(plotStations));
+    var overlayTask      = Promise.all([eventStoreTask, settingsTask, renderTask]).then(apply(drawOverlay));
+    var fieldTask        = Promise.all([eventStoreTask, settingsTask, renderTask]).then(apply(buildFieldGrid));
     var animateTask      = Promise.all([settingsTask, fieldTask]).then(apply(animate));
     var postInitTask     = Promise.all([settingsTask, fieldTask, overlayTask, topoTask]).then(apply(postInit));
 
     Promise.all([
         topoTask,
-        dataTask,
+        eventStoreTask,
         initTask,
         settingsTask,
         meshTask,

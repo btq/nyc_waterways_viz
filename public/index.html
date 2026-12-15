@@ -19,7 +19,7 @@
 </head>
 
 <body>
-	<div id="display" data-topography="data/nyc_water_topo.json" data-samples="data/currents/partitioned/index.json"
+	<div id="display" data-topography="data/nyc_water_topo.json" data-samples="data/currents/stations.json"
                       data-type="current" data-date="" >
 		<!-- SVG map layer (bottom) - transformed by zoom/pan -->
 		<svg id="map-svg" class="fill-screen" xmlns="http://www.w3.org/2000/svg" version="1.1"></svg>
@@ -91,7 +91,6 @@
 -->    
 	<script src="https://d3js.org/d3.v7.min.js"></script>
 	<script src="https://d3js.org/topojson.v3.min.js"></script>
-	<script src="js/mvi.js" charset="utf-8"></script>
 	<script src="js/currents.js" charset="utf-8"></script>
 
     <!--
