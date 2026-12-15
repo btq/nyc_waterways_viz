@@ -1,91 +1,82 @@
 # NYC Waterways Visualization
 
-A high-performance visualization of tidal currents in New York City's waterways using real-time and historical NOAA data. This project combines GIS processing, data science pipelines, and HTML5 Canvas animation to create an interactive map of tidal flows.
+A high-performance interactive visualization of tidal currents in New York City's waterways using NOAA tidal current predictions. Built with D3, TopoJSON, HTML5 Canvas, and a compact binary data pipeline, it runs smoothly at 60 FPS on both desktop browsers and mobile phones.
 
 ![Project Status](https://img.shields.io/badge/status-active-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
 ## Project Overview
 
-This visualization creates a fluid, animated map where thousands of particles represent the speed and direction of tidal currents. Unlike simple vector fields, this project implements geographically-aware interpolation that respects land masses, ensuring currents flow around islands and peninsulas rather than through them.
+This visualization renders thousands of animated particles tracing the speed and direction of tidal currents across New York Harbor, the Hudson River, the East River, the Harlem River, and western Long Island Sound. Geographically-aware interpolation prevents flow data from bleeding across land masses, keeping currents aligned with channels and islands.
 
 ### Key Features
 
-*   **Real-time Animation:** HTML5 Canvas-based particle system rendering thousands of moving elements.
-*   **Geographic Accuracy:** Custom TopoJSON map derived from US Census Bureau shapefiles, clipped and optimized for the NYC Harbor.
-*   **Physics-Based Interpolation:** Custom Inverse Distance Weighting (IDW) algorithm with "line-of-sight" land avoidance, preventing data bleed across land masses.
-*   **Interactive Controls:** Time travel controls to view past or future tidal conditions, and click-to-inspect functionality for specific location data.
-*   **Data Pipeline:** Python-based ETL pipeline that scrapes NOAA tidal predictions and interpolates continuous flow data from discrete tidal events.
+*   **Smooth 60 FPS HiDPI Animation:** `requestAnimationFrame` particle system using flat TypedArrays, RK2 (midpoint) streamline advection, frame-rate-independent trail fading, and a maritime speed color ramp.
+*   **Desktop & Mobile Responsive:** Full-bleed viewport layout with HiDPI canvas scaling, compact non-overlapping corner HUD overlays, and automatic resize/orientation handling.
+*   **Zoom & Pan:** `d3.zoom()` (1×–12×) with mouse wheel, click-drag, double-click, mobile pinch-zoom/pan, compact `+` / `−` / `↺` buttons, crisp non-scaling SVG shorelines, and viewport-aware particle spawning.
+*   **Compact Full-Year Binary Data:** All 365 days of 2026 tidal events (149,595 events across 53 active NOAA stations) packed into ~600 KB raw (~211 KB gzipped) with zero extra fetches when changing dates.
+*   **Instant Time Scrubbing & Timelapse:** Precomputed spatial IDW weights update the vector field in `< 1 ms`, enabling a continuous 24-hour slider (with `6am`/`12pm`/`6pm` ticks), a date picker, a **Now** (NYC time) button, and **Play/Pause** timelapse playback at 1 simulated hour/second.
+*   **Point & Station Inspection + Units Toggle:** Tap any water point or red NOAA station marker to see live bearing, compass direction, speed, and station metadata—with a persistent **`kt` / `mph` / `m/s`** toggle that updates all labels in real time.
 
 ## Technical Architecture
 
-### 1. Geographic Data Processing (Shapefiles)
+### 1. Geographic Data Processing
 
-The foundation of the visualization is a custom topography map derived from US Census Bureau data.
+The base map is a custom TopoJSON derived from US Census Bureau TIGER/Line Area Hydrography shapefiles, clipped to NYC Harbor (`-74.0565, 40.5440` to `-73.7800, 40.8840`) and simplified in QGIS. See [public/data/README.md](public/data/README.md) for the exact `ogr2ogr` and `topojson` commands.
 
-*   **Source Data:** TIGER/Line Shapefiles (Area Hydrography and County Subdivisions).
-*   **Preprocessing:** Merged and clipped using `ogr2ogr` and QGIS to focus on the NYC harbor (approx. -74.05, 40.54 to -73.78, 40.88).
-*   **Optimization:** Converted to **TopoJSON** format to significantly reduce file size and encode topology.
+### 2. NOAA Data Pipeline & Compact Binary Event Storage
 
-### 2. NOAA Data Pipeline
+Motion data is derived from NOAA's predicted tidal events (**Slack**, **Max Flood**, **Max Ebb**) across 53 active harbor stations (excluding "Weak and variable" stations from interpolation).
 
-Motion data is derived from the National Oceanic and Atmospheric Administration (NOAA).
-
-*   **Data Collection:** Scrapes NOAA predicted tidal events (Slack, Max Flood, Max Ebb) and station metadata.
-*   **Time Series Generation:** Uses cosine interpolation to approximate sinusoidal tidal flows between discrete events:
+*   **Offline Packing (`generate_compact_events.py`):** Instead of storing pre-sampled 15-minute snapshots, the pure-Python stdlib script packs raw tidal events from `stations_dim.csv` and `currents_fact.csv` into:
+    *   `public/data/currents/stations.json` (~9.6 KB): station names, depths, coordinates, mean flood/ebb directions, and binary array offsets.
+    *   `public/data/currents/events_2026.bin` (~598 KB raw / ~211 KB gzipped): little-endian Structure-of-Arrays binary containing `Uint16` delta-minutes between consecutive events followed by `Int16` signed speeds (`speed_knots × 100`, positive = flood, negative = ebb, 0 = slack).
+*   **Client-Side Cosine Interpolation:** On load, the browser decodes the binary file into flat `Int32Array` / `Float32Array` buffers and evaluates any continuous NYC wall-clock timestamp (timezone- and DST-safe via UTC wall-clock minutes) using binary search + sinusoidal cosine interpolation:
     $$ v(t) = \frac{v_{start} - v_{end}}{2} \cos(\pi \cdot t_{ratio}) + \frac{v_{start} + v_{end}}{2} $$
-*   **Partitioning:** Data is partitioned into daily JSON files to optimize client-side loading performance.
 
-### 3. Animation Mathematics (MVI)
+### 3. Spatial Vector Field & Particle Animation
 
-*   **Vector Field Generation:** Uses **Inverse Distance Weighting (IDW)** to estimate current vectors at every screen pixel based on the nearest $k$ stations.
-*   **Land Mass Avoidance:** Implements a **Line-of-Sight penalty**. The algorithm samples the path between a pixel and a station using the water mask. If land is detected (sampled every 8 pixels for performance), a significant distance penalty is applied, effectively "blocking" the station's influence.
-*   **Heatmap Overlays:** Uses **Thin Plate Spline (TPS)** interpolation for smooth color-coded overlays of current speeds.
+*   **Precomputed Land-Aware IDW Weight Grid:** Because station locations and shorelines are static, the browser computes the top-5 land-penalized Inverse Distance Weighting (IDW) station indices and normalized weights **once** on startup (or resize) across a regular water grid (`gridStep` 3–5 px) using exact lower-bound distance pruning and a line-of-sight land penalty across a compact 1-byte/px water mask (rendered at up to 2× resolution for crisp zoomed shorelines).
+*   **`< 1 ms` Field Updates & Bilinear Sampling:** Changing the timestamp runs a single flat 5-neighbor multiply-add per water cell, and particles sample the field with **bilinear interpolation** over valid water corners for smooth trajectories at any zoom level.
+*   **RK2 Streamline Integration:** Particles evolve in world space inside flat `Float32Array` buffers using midpoint (RK2) integration and project to screen space through the active `d3.zoomTransform`, spawning strictly within visible water cells when zoomed in.
 
 ## Installation & Usage
 
 ### Prerequisites
 
-*   A standard web server (Apache, Nginx, Python `http.server`, etc.) to serve the static files.
-*   (Optional) Python 3.x for running the data generation tools.
+*   Any static HTTP server (Python `http.server`, Nginx, Caddy, GitHub Pages, etc.).
+*   Python 3 (only needed to serve locally or regenerate the compact binary event files).
 
 ### Running the Visualization
 
 1.  Clone the repository:
     ```bash
     git clone https://github.com/btq/nyc_waterways_viz.git
+    cd nyc_waterways_viz
     ```
-2.  Navigate to the public directory:
+2.  Start a local web server from the project root:
     ```bash
-    cd nyc_waterways_viz/public
+    python3 -m http.server 8000 --directory public
     ```
-3.  Start a local web server. For example, using Python:
-    ```bash
-    python3 -m http.server 8000
-    ```
-4.  Open your browser and navigate to `http://localhost:8000`.
+    *(To test on a phone over the same Wi-Fi network, add `--bind 0.0.0.0` and open `http://<your-computer-local-ip>:8000`.)*
+3.  Open **http://localhost:8000** in your browser.
 
-### Data Updates
+### Regenerating Tidal Event Data
 
-To generate new data files (e.g., for upcoming years):
-
-1.  Navigate to the tools directory:
+*   To rebuild `public/data/currents/stations.json` and `public/data/currents/events_2026.bin` from `tools/data_generation/stations_dim.csv` and `currents_fact.csv` (uses only the Python standard library):
     ```bash
-    cd tools/data_generation
+    python3 tools/data_generation/generate_compact_events.py
     ```
-2.  Install dependencies (create a venv recommended):
-    ```bash
-    pip install -r requirements.txt
-    ```
-    *(Note: Ensure you have `beautifulsoup4`, `requests`, `pandas`, `numpy` installed)*
-3.  Run the scraping and generation scripts (refer to individual script headers for usage).
+*   To scrape fresh NOAA predictions for future years, see the scraping scripts and notebook in `tools/data_generation/` (`beautifulsoup4`, `requests`, `pandas`, `numpy`).
 
 ## Directory Structure
 
-*   `public/`: The web application (HTML, CSS, JS) and static data assets.
-    *   `js/`: Core logic including `currents.js` (main app) and `mvi.js` (math library).
-    *   `data/`: TopoJSON maps and partitioned current data.
-*   `tools/`: Python scripts for data scraping and processing.
+*   `public/`: Static web application and runtime data assets.
+    *   `index.html`: App shell, viewport configuration, and floating HUD controls.
+    *   `css/styles.css`: Full-viewport responsive styles for desktop and mobile.
+    *   `js/currents.js`: Compact binary event loader, precomputed IDW weight grid, 60 FPS Canvas particle engine, and `d3.zoom()` interaction.
+    *   `data/`: TopoJSON harbor maps and compact current assets (`stations.json`, `events_2026.bin`).
+*   `tools/data_generation/`: NOAA scraping scripts, station/event CSVs, and `generate_compact_events.py`.
 
 ## License
 
@@ -93,6 +84,6 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Acknowledgments
 
-*   **NOAA Tides & Currents** for the underlying data.
+*   **NOAA Tides & Currents** for the underlying tidal current predictions.
 *   **US Census Bureau** for geographic shapefiles.
 *   Inspired by the work of **Cameron Beccario** (earth.nullschool.net) and **Fernanda Viégas & Martin Wattenberg** (hint.fm/wind).
